@@ -338,17 +338,6 @@ def _look(bot, hwnd):
     return None, " | ".join(seen)
 
 
-def _click_marker(bot, hwnd, hit, seen_markers):
-    """Clicks the marker only when it is one of CLICK_MARKERS. Any other marker is just noted in the
-    log, once each time it changes."""
-    marker, rect = hit
-    if marker in CLICK_MARKERS:
-        ingame.click_word(bot, hwnd, rect, f"Quest marker '{marker}'")
-    elif not seen_markers or seen_markers[-1] != marker:
-        bot.log(f"Quest Board: the quest is '{marker}'.")
-    seen_markers.append(marker)
-
-
 def _verify_done(bot, hwnd, daily):
     """Looks at the Quest Board attempts again. Returns True when it is done (1/1)."""
     bot.log("Quest Board: checking whether it is finished.")
