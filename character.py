@@ -9,11 +9,13 @@ Screens, in the order they are recognised:
   title screen      "Tap" below the logo                     -> tap the screen
   reward window     "Congrats" / "Tap blank area to close"   -> click it
   character select  "Continue Adventure" is visible          -> pick the first character, continue
-  game world        HUD markers (Base / Job / Auto) or the Game Menu -> close pop-ups, clear the menu
+  game world        "UTC+" clock text or the inventory icon, or the Game Menu -> close pop-ups, clear the menu
   anything else     loading or unknown                       -> wait (no key is pressed)
 
 The Recent News window and the title screen are found with two small, quick reads instead of a
-full read of the window, so they are handled as soon as they appear.
+full read of the window, so they are handled as soon as they appear. Right after the title screen
+is tapped, only the small "Lv." area is watched, so the first character is picked as soon as the
+character list shows.
 
 Once the character screen or the game world has been seen, the screen is followed with a quick
 read of its bottom strip only. The full window is read again when that shows nothing familiar.
@@ -47,14 +49,18 @@ TAP_POINT = (0.501, 0.704)                 # where the screen is tapped
 TAP_POLL = 0.5                             # seconds between looks for "Tap" after the news is closed
 TAP_POLLS = 10                             # looks before the normal flow takes over
 
-LEVEL_POLL = 0.5                # seconds between looks for the "Lv." text
-LEVEL_POLLS = 12                # looks per attempt
+LEVEL_POLL = 0.3                # seconds between looks for the "Lv." text
+LEVEL_POLLS = 20                # looks per attempt
 SAME_SPOT = 3                   # pixels the "Lv." may differ between two looks and still count as still
 CONTINUE_DELAY = 0.7            # seconds between selecting the character and pressing Continue
 CONTINUE_RETRY_AFTER = 6        # seconds before Continue Adventure is pressed again
 LOAD_TIMEOUT = 150              # seconds the world may take to load after Continue Adventure
 WORLD_RECHECK = 0.5             # seconds to look again before acting in the game world
-FAST_MISS_LIMIT = 4             # quick reads in a row that may find nothing before a full read is done
+FAST_MISS_LIMIT = 16            # quick looks in a row that may find nothing before the slower reads are done
+LOAD_POLL = 0.3                 # seconds between quick looks while the world loads
+REVIVE_POINT = (0.786, 0.90)    # "Return to save point" on the Death screen
+REVIVE_WAIT = 2.0               # seconds to wait after it, before the game world is looked for again
+MAX_REVIVES = 5
 MAX_RESIZES = 4
 MAX_MISFITS = 6                 # times in a row the window may need re-fitting before giving up
 MAX_UNKNOWN = 60                # unrecognised looks (about a second apart) before the bot gives up
@@ -68,6 +74,7 @@ class CharacterState:
 
     def __init__(self):
         self.use_strip = False        # the quick bottom-strip read is used once the game has got past the title
+        self.just_tapped = False      # the title screen was just tapped: go straight to the character list
         self.fast_misses = 0
         self.resizes = 0
         self.misfits = 0
@@ -79,6 +86,7 @@ class CharacterState:
         self.menu_esc = 0
         self.menu_seen = False        # the Game Menu was opened by us and still has to be closed
         self.menu_close_tries = 0
+        self.revives = 0
         self.ready = False
 
 
@@ -199,10 +207,11 @@ def _click_fraction(bot, hwnd, point):
     return x, y
 
 
-def _tap_screen(bot, hwnd):
+def _tap_screen(bot, hwnd, st):
     x, y = _click_fraction(bot, hwnd, TAP_POINT)
     bot.log(f"Title screen: tapped the screen at x={x}, y={y}.")
-    bot.sleep(random.uniform(0.8, 1.2))
+    st.just_tapped = True
+    bot.sleep(random.uniform(0.4, 0.6))
 
 
 def _title_screens(bot, hwnd, st):
@@ -214,12 +223,12 @@ def _title_screens(bot, hwnd, st):
         for _ in range(TAP_POLLS):
             bot.sleep(TAP_POLL)
             if _tap_showing(_read_area(bot, hwnd, TAP_AREA)):
-                _tap_screen(bot, hwnd)
+                _tap_screen(bot, hwnd, st)
                 break
         return True
     if _tap_showing(_read_area(bot, hwnd, TAP_AREA)):
         st.unknown_count = 0
-        _tap_screen(bot, hwnd)
+        _tap_screen(bot, hwnd, st)
         return True
     return False
 
@@ -227,10 +236,10 @@ def _title_screens(bot, hwnd, st):
 # ----- character select -----
 def _select_first_character(bot, hwnd, st):
     """Finds the first character's "Lv." and clicks its centre once it has held still.
-    It looks every half second. The text must be found at the same place twice in a row, so a
-    moving or animated screen never causes a click on the wrong spot. If it cannot be seen after
-    two looks, the game window is probably not fitted (the game can switch itself to full screen
-    while loading), so the window is fitted again and the search carries on."""
+    It looks every few tenths of a second. The text must be found at the same place twice in a
+    row, so a moving or animated screen never causes a click on the wrong spot. If it cannot be
+    seen after two looks, the game window is probably not fitted (the game can switch itself to
+    full screen while loading), so the window is fitted again and the search carries on."""
     winutil.activate(hwnd)
     previous, missing, refitted = None, 0, False
     for _ in range(LEVEL_POLLS):
@@ -328,6 +337,21 @@ def _game_world(bot, hwnd, state, st):
     bot.sleep(0.2)  # the menu slides in, it is read on the next look
 
 
+def _revive(bot, hwnd, st):
+    """The character may be dead after logging in, and the Death screen hides the game world.
+    Clicks Return to save point. Returns True when it did, so the world is looked for again."""
+    if not scene.character_dead(bot, hwnd):
+        return False
+    st.revives += 1
+    if st.revives > MAX_REVIVES:
+        raise StepFailed("The character is dead and Return to save point did not work.")
+    st.unknown_count = st.fast_misses = 0
+    x, y = _click_fraction(bot, hwnd, REVIVE_POINT)
+    bot.log(f"The character is dead. Return to save point clicked at x={x}, y={y}.", "WARN")
+    bot.sleep(REVIVE_WAIT)
+    return True
+
+
 def _misfitted(bot, hwnd):
     """True when the game window is not inside the area reserved for it, for example after the
     game switched itself to full screen and now covers the console."""
@@ -352,8 +376,8 @@ def _refit_if_needed(bot, hwnd, st):
 
 
 def _cancel_dialog(bot, hwnd, words):
-    """Cancels a "Return to login screen?" style confirmation if one is ever open.
-    Cancel keeps the game where it is. Returns True when a dialog was cancelled."""
+    """Esc on the character screen opens "Return to login screen?" (the title screen has a similar
+    exit dialog). Cancel keeps the game where it is. Returns True when a dialog was cancelled."""
     asking = scene.has(words, "return to login") or (scene.has(words, "cancel") and scene.has(words, "confirm"))
     if asking and _click_phrase(bot, hwnd, words, "cancel"):
         bot.log("A confirmation dialog was open. Cancel clicked.", "WARN")
@@ -372,23 +396,46 @@ def advance(bot, hwnd, st):
     if _refit_if_needed(bot, hwnd, st):
         return
 
+    # An advertisement window can open over the game at any time. It is closed before anything is read.
+    for text in winutil.close_popup_windows(hwnd):
+        bot.log(f"Extra game window closed ({text}).", "WARN")
+        bot.sleep(0.5)
+
+    # Right after the title screen was tapped, only the small "Lv." area is watched. No other
+    # screen is read, so the first character is picked as soon as the list appears.
+    if st.just_tapped and not st.use_strip:
+        st.just_tapped = False
+        if _select_first_character(bot, hwnd, st):
+            st.use_strip = True
+            st.unknown_count = 0
+            bot.sleep(CONTINUE_DELAY)
+            return _character_select(bot, hwnd, st)
+        return   # not visible yet: the normal flow looks at the whole screen next
+
     # Recent News and the title screen come first, before the character screen has been reached.
     if not st.use_strip and _title_screens(bot, hwnd, st):
         return
 
+    # Quick looks, used once the game has got past the title screen.
     if st.use_strip:
-        # The game world and the Game Menu are told apart by two tiny reads, which is the quickest look.
-        state = scene.screen_state(bot, hwnd)
+        loading = (st.continue_clicked_at is not None and
+                   time.monotonic() - st.continue_clicked_at < LOAD_TIMEOUT)
+        acting = st.world_stable or st.menu_seen or st.menu_esc or st.popups_closed   # the world was reached already
+        if loading and not acting:
+            # Still loading: only the world is looked for, by colour and one picture, which costs no OCR.
+            state = "world" if scene.world_visible(bot, hwnd) else None
+        else:
+            state = scene.screen_state(bot, hwnd)
         if state:
             st.fast_misses = st.unknown_count = 0
             return _game_world(bot, hwnd, state, st)
-        loading = (st.continue_clicked_at is not None and
-                   time.monotonic() - st.continue_clicked_at < LOAD_TIMEOUT)
         if loading and st.fast_misses < FAST_MISS_LIMIT:
             st.fast_misses += 1
-            bot.sleep(0.5)   # still loading: look again soon
+            bot.sleep(LOAD_POLL)   # still loading: look again soon
             return
-        st.fast_misses = 0   # nothing familiar for a while: read the bottom strip and the whole window below
+        st.fast_misses = 0   # nothing familiar for a while: the slower reads below
+        if _revive(bot, hwnd, st):
+            return
         rect, words = scene.read_strip(bot, hwnd)
         if _close_reward_popup(bot, hwnd, rect, words, st):
             return
@@ -416,15 +463,19 @@ def advance(bot, hwnd, st):
         st.unknown_count = 0
         _click_phrase(bot, hwnd, words, "tap the screen")
         bot.log("Title screen: tapped the screen.")
-        bot.sleep(random.uniform(0.8, 1.2))
+        st.just_tapped = True
+        bot.sleep(random.uniform(0.4, 0.6))
         return
 
-    # The Game Menu covers the HUD markers, so it has to be checked before the HUD itself.
     state = scene.screen_state(bot, hwnd)
     if state:
         st.use_strip = True
         st.unknown_count = 0
         return _game_world(bot, hwnd, state, st)
+
+    # The game world is not showing: the character may be dead.
+    if _revive(bot, hwnd, st):
+        return
 
     # Loading or unknown screen.
     loading = (st.continue_clicked_at is not None and

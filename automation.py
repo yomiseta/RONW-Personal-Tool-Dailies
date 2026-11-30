@@ -39,6 +39,7 @@ class Automation:
         self._resume.set()
         self._thread = None
         self.action = actions.IDLE      # the current goal; the loops below run while it stays unchanged
+        self.account = ""               # the account being automated, shown in the ACTION bar
 
     # ----- logging -----
     def _log(self, message, *level):
@@ -121,8 +122,11 @@ class Automation:
 
     # ----- goals -----
     def _set_goal(self, title):
-        self.action = title
-        self.set_action(title)
+        self.action = title   # the goal loop compares against this, so it stays the plain title
+        if self.account and self.account.lower() not in title.lower():
+            self.set_action(f"{self.account} - {title}")
+        else:
+            self.set_action(title)
 
     def pursue(self, goal):
         """Works on one goal until it is verified as done.
@@ -163,6 +167,7 @@ class Automation:
             traceback.print_exc()
         finally:
             self._save_log()
+            self.account = ""
             self.set_action(actions.IDLE)
             self.on_done()
 
@@ -192,18 +197,20 @@ class Automation:
         launcher.open_and_arrange(self, self.launcher_path)
         for number, acc in enumerate(pending, 1):
             self.log(f"Account {number} of {len(pending)}: {acc.name}")
+            self.account = acc.name
             self.pursue(goals.LoginGoal(acc.name, acc.password))
             daily = daily_goals.DailyState.load(acc.name)
-            for key, goal_class, label in daily_goals.ORDER:
+            for key, goal_class, label, needs in daily_goals.ORDER:
                 if getattr(daily, key):
                     self.log(f"{label} was already done today. Skipped.")
+                elif needs and not getattr(daily, needs):
+                    self.log(f"{label} is skipped: {needs.replace('_', ' ')} is not done.", "WARN")
                 else:
                     self.pursue(goal_class(daily))
             # The next goals (Monster Extermination) go here.
             if number < len(pending):
                 self._close_game("Closing the game for the next account...")
-        self.log("All accounts finished the current automations. "
-                 "(Monster Extermination is not built yet.", "OK")
+        self.log("All accounts finished the current automations.", "OK")
 
     def _close_game(self, message):
         """Closes the game. It is asked to close first, like the window's close button;

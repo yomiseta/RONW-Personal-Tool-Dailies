@@ -62,8 +62,9 @@ def _key(vk, up=False):
     return INPUT(INPUT_KEYBOARD, _INPUT_UNION(ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if up else 0, 0, 0)))
 
 
-def click_point(bot, hwnd, x, y, clicks=1, hover_ms=0):
+def click_point(bot, hwnd, x, y, clicks=1, hover_ms=0, hold_ms=None):
     """Moves the pointer to (x, y) and clicks.
+    `hold_ms` is how long the button stays down before it is released (a random short hold by default).
     Raises StepFailed if another window is on top of that spot, so we never click the wrong program."""
     bot.checkpoint()
     if winutil.root_window_at(x, y) != hwnd:
@@ -76,7 +77,10 @@ def click_point(bot, hwnd, x, y, clicks=1, hover_ms=0):
     for i in range(clicks):
         _send([_mouse(MOUSEEVENTF_LEFTDOWN)])
         # A plain sleep on purpose: pausing here must never leave the button held down.
-        time.sleep(random.uniform(55, 130) / 1000)
+        if hold_ms is None:
+            time.sleep(random.uniform(55, 130) / 1000)
+        else:
+            time.sleep(random.uniform(hold_ms, hold_ms + 30) / 1000)
         _send([_mouse(MOUSEEVENTF_LEFTUP)])
         if i < clicks - 1:
             time.sleep(random.uniform(40, 80) / 1000)

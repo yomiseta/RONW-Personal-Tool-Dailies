@@ -7,6 +7,8 @@ PEER_ARENA = "Peer Arena"
 QUEST_BOARD = "Quest Board"
 GUILD = "Guild Dailies"
 INVENTORY = "Check inventory"
+ACTIVITY = "Claim activity reward"
+MONSTER = "Monster Extermination"
 
 def logging_in(account):
     return f"Logging in {account}"

@@ -65,7 +65,7 @@ def run(bot, hwnd, daily):
         return
 
     ingame.begin(bot, hwnd, "Guild Dailies: pressing Go.")
-    ingame.click_fraction(bot, hwnd, GO, "Go")
+    ingame.press_go(bot, hwnd, GO, POPUP_AREA, "guild", "Go")
     bot.sleep(TELEPORT_WAIT)
 
     ingame.begin(bot, hwnd, "Guild Dailies: looking for the Talk prompt.")

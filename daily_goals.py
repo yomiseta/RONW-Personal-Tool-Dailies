@@ -11,7 +11,9 @@ import quest_board
 import reward_retrieval
 from errors import StepFailed
 from goals import Goal, game_window
-
+import activity_reward
+import monster_extermination
+import winutil
 
 @dataclass
 class DailyState:
@@ -23,6 +25,8 @@ class DailyState:
     peer_arena: int = 0
     guild: int = 0
     quest_board: int = 0
+    activity: int = 0
+    monster: int = 0
 
     @classmethod
     def load(cls, account):
@@ -40,7 +44,8 @@ class _InGameGoal(Goal):
     def _window(self):
         hwnd = game_window()
         if hwnd is None:
-            raise StepFailed("The game window was not found.")
+            raise StepFailed("The game window was not found. Visible windows: "
+                             + winutil.describe_windows())
         return hwnd
 
     def _record(self):
@@ -123,12 +128,44 @@ class QuestBoardGoal(_InGameGoal):
         self._record()
 
 
-# The order the goals are worked through for each account: (name in DailyState, goal, name for the log).
+class ActivityGoal(_InGameGoal):
+    title = actions.ACTIVITY
+    key = "activity"
+
+    def __init__(self, daily):
+        super().__init__(daily)
+        self.finished = False   # set once it ran, even when the reward was not available yet
+
+    def is_done(self, bot):
+        return self.finished or self.daily.activity == 1
+
+    def step(self, bot):
+        activity_reward.run(bot, self._window(), self.daily)
+        self.finished = True
+        self._record()
+
+
+class MonsterGoal(_InGameGoal):
+    title = actions.MONSTER
+    key = "monster"
+
+    def is_done(self, bot):
+        return self.daily.monster == 1
+
+    def step(self, bot):
+        monster_extermination.run(bot, self._window(), self.daily)
+        self._record()
+
+
+# The order the goals are worked through for each account:
+# (name in DailyState, goal, name for the log, name of a goal that must be done first or None).
 ORDER = (
-    ("inventory", InventoryGoal, "Inventory check"),
-    ("retrieval", RetrievalGoal, "Retrieve from Events"),
-    ("mail", MailGoal, "Check and read mails"),
-    ("peer_arena", PeerArenaGoal, "Peer Arena"),
-    ("guild", GuildGoal, "Guild Dailies"),
-    ("quest_board", QuestBoardGoal, "Quest Board"),
+    ("inventory", InventoryGoal, "Inventory check", None),
+    ("retrieval", RetrievalGoal, "Retrieve from Events", None),
+    ("mail", MailGoal, "Check and read mails", None),
+    ("peer_arena", PeerArenaGoal, "Peer Arena", None),
+    ("quest_board", QuestBoardGoal, "Quest Board", None),
+    ("guild", GuildGoal, "Guild Dailies", None),
+    ("activity", ActivityGoal, "Activity reward", None),
+    ("monster", MonsterGoal, "Monster Extermination", "activity"),
 )

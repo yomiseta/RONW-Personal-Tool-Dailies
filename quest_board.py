@@ -22,6 +22,7 @@ TRACKER_AREA = (0.022, 0.173, 0.158, 0.429)      # the quest widget in the game 
 QUESTS_TITLE_AREA = (0.04, 0.04, 0.18, 0.11)     # title of the Quests window
 GO_AREA = (0.681, 0.785, 0.752, 0.831)           # the Go button of the Quests window
 LIMIT_AREA = (0.200, 0.725, 0.800, 0.790)        # "You've reached today's participation limit..." line
+COORD_AREA = (0.885, 0.155, 0.945, 0.187)        # the map coordinates "293, 364" under the minimap
 
 # The five quest cards. They are not used yet: they are for spotting rare rewards later.
 QUEST_AREAS = ((0.104, 0.267, 0.242, 0.511), (0.297, 0.275, 0.447, 0.498), (0.518, 0.282, 0.654, 0.511),
@@ -56,18 +57,12 @@ FIRST_LOOK_TRIES = 8           # the quest takes a moment to show in the widget:
 FIRST_LOOK_EVERY = 2.5         # seconds between those looks
 FUZZY_MIN = 7                  # markers with at least this many letters also match with a small OCR mistake
 FUZZY_RATIO = 0.86             # how alike the text must be for such a match
-CHECK_EVERY = 15               # seconds between looks at the quest widget
-VERIFY_FROM = 12               # from this look on, a missing marker may mean the board is finished
-VERIFY_EXTRA_WAIT = 5          # seconds before the second look when the marker is missing
-RECOVER_FROM = 25              # from this look on, a missing marker is looked for in the Quests window
+CHECK_EVERY = 10               # seconds between looks at the quest widget and the map coordinates
+STILL_CHECKS = 3               # looks in a row with the same coordinates before the character counts as stopped
+CLICKS_PER_MARKER = 3          # clicks on a marker for a stopped character before the bot gives up
+MISSING_TRIES = 3              # looks in a row without any marker before the Quest Board counts as finished
 MAX_RECOVERY = 3               # times the Quests window is used before the bot stops
-MAX_CHECKS = 60                # looks at the quest widget before the bot gives up (15 minutes)
-
-
-# Only these markers are clicked. Clicking a monster quest would send the character back to the
-# monster's first spawn point and the quest would never finish, so those are only watched.
-CLICK_MARKERS = ("Commemorative Photo",)
-
+MAX_CHECKS = 90                # looks at the quest widget before the bot gives up (15 minutes)
 
 # What the quest widget shows while a commission is running. A name ending with * is a stem: it
 # matches when the text only starts with it, because OCR misreads the rest of long names.
@@ -376,7 +371,7 @@ def _recover(bot, hwnd):
     ingame.click_fraction(bot, hwnd, DAILY_TAB, "Daily tab")
     ingame.begin(bot, hwnd, "Quest Board: looking for the Go button.")
     ingame.wait_word(bot, hwnd, GO_AREA, "go", "Go button of the Daily quest")
-    ingame.click_fraction(bot, hwnd, QUEST_GO, "Go")
+    ingame.press_go(bot, hwnd, QUEST_GO, GO_AREA, "go", "Go")
 
 
 def _limit_reached(bot, hwnd, daily, board_started):
@@ -409,8 +404,22 @@ def _first_look(bot, hwnd):
     return None
 
 
+def _read_coords(bot, hwnd):
+    """The map coordinates under the minimap as (x, y), or None when they could not be read."""
+    text = " ".join(w.text for w in ingame.read_words(bot, hwnd, COORD_AREA))
+    found = re.search(r"(\d+)\D{1,3}(\d+)", text)
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
 def _watch(bot, hwnd, daily, can_restart, board_started):
-    """Follows the running commission. Returns "done", or "restart" when the quest never began."""
+    """Follows the running commission. Returns "done", or "restart" when the quest never began.
+
+    Every CHECK_EVERY seconds the map coordinates are read. While they change, the character is
+    doing the quest and the quest widget is not looked at. When they stay the same, the widget is read:
+      - a marker is clicked once the coordinates stayed the same for STILL_CHECKS looks; after
+        CLICKS_PER_MARKER clicks on the same marker without any movement the bot stops;
+      - when no marker shows for MISSING_TRIES looks in a row, the Quest Board is checked and, when it
+        is finished, ended."""
     bot.sleep(START_SETTLE)
     ingame.ensure_world(bot, hwnd)
     bot.log("Quest Board: following the quests.")
@@ -420,37 +429,71 @@ def _watch(bot, hwnd, daily, can_restart, board_started):
             bot.log("Quest Board: no quest marker appeared. Repeating the flow once.", "WARN")
             return "restart"
         raise Halt("Stopped: no quest marker was detected, even after repeating the Quest Board flow.")
+    bot.log("Quest Board: the quests have started.", "OK")
 
     recoveries = 0
-    seen_markers = []
+    missing = 0          # looks in a row without any marker
+    current = None       # the marker that is showing
+    last_coords = None
+    still = 0            # looks in a row with the same coordinates
+    was_moving = False
+    clicks = {}          # clicks made on each marker because the character stood still
     for check in range(1, MAX_CHECKS + 1):
         started = time.monotonic()
         ingame.clear_loot(bot, hwnd)
         if _limit_reached(bot, hwnd, daily, board_started):
-            return "done"
-        if check == 1:
-            hit = first
+            return "done"   # "You've reached" is one small read, so it is looked for even while moving
+
+        coords = _read_coords(bot, hwnd)
+        moving = coords is not None and last_coords is not None and coords != last_coords
+        if coords is None:
+            bot.log("Quest Board: the map coordinates could not be read.", "WARN")
         else:
-            hit, seen = _look(bot, hwnd)
-        if hit:
-            _click_marker(bot, hwnd, hit, seen_markers)
-        elif check >= VERIFY_FROM:
-            bot.log(f"Quest Board: no marker at look {check} (text read: {seen[:90]}). "
-                    f"Looking again in {VERIFY_EXTRA_WAIT} seconds.")
-            bot.sleep(VERIFY_EXTRA_WAIT)
-            ingame.clear_loot(bot, hwnd)
-            if _limit_reached(bot, hwnd, daily, board_started):
-                return "done"
-            hit, seen = _look(bot, hwnd)
-            if hit:
-                _click_marker(bot, hwnd, hit, seen_markers)
-            elif _verify_done(bot, hwnd, daily):
-                return "done"
-            elif check >= RECOVER_FROM:
-                recoveries += 1
-                if recoveries > MAX_RECOVERY:
-                    raise Halt("Stopped: the quest could not be resumed from the Quests window.")
-                _recover(bot, hwnd)
+            still = 0 if (moving or last_coords is None) else still + 1
+            last_coords = coords
+
+        if moving:
+            # The character is doing the quest. The quest widget is not looked at.
+            if not was_moving:
+                bot.log(f"Quest Board: the character is moving ({coords[0]}, {coords[1]}).")
+            was_moving, missing = True, 0
+            clicks.clear()   # it is moving again, so any earlier click worked
+        else:
+            was_moving = False
+            if check == 1:
+                hit, seen = first, ""
+            else:
+                hit, seen = _look(bot, hwnd)
+
+            if hit is None:
+                missing += 1
+                current = None
+                bot.log(f"Quest Board: no quest marker ({missing}/{MISSING_TRIES}). Text read: {seen[:90]}")
+                if missing >= MISSING_TRIES:
+                    if _verify_done(bot, hwnd, daily):
+                        return "done"
+                    missing = 0
+                    recoveries += 1
+                    if recoveries > MAX_RECOVERY:
+                        raise Halt("Stopped: the quest could not be resumed from the Quests window.")
+                    _recover(bot, hwnd)
+            else:
+                missing = 0
+                marker, rect = hit
+                if marker != current:
+                    current = marker
+                    bot.log(f"Quest Board: the quest is '{marker}'.")
+                if still >= STILL_CHECKS:
+                    made = clicks.get(marker, 0)
+                    if made >= CLICKS_PER_MARKER:
+                        raise Halt(f"Stopped: the character is not moving after {CLICKS_PER_MARKER} clicks "
+                                   f"on the marker '{marker}' (coordinates {coords[0]}, {coords[1]}).")
+                    clicks[marker] = made + 1
+                    bot.log(f"Quest Board: the character has not moved for {STILL_CHECKS * CHECK_EVERY} "
+                            f"seconds (at {coords[0]}, {coords[1]}). Clicking the marker "
+                            f"({made + 1}/{CLICKS_PER_MARKER}).", "WARN")
+                    ingame.click_word(bot, hwnd, rect, f"Quest marker '{marker}'")
+                    still = 0
         bot.sleep(max(CHECK_EVERY - (time.monotonic() - started), 1.0))
     raise Halt(f"Stopped: the Quest Board is still not finished after {MAX_CHECKS} looks.")
 
@@ -465,7 +508,7 @@ def run(bot, hwnd, daily):
             return
 
         ingame.begin(bot, hwnd, "Quest Board: pressing Go.")
-        ingame.click_fraction(bot, hwnd, GO, "Go")
+        ingame.press_go(bot, hwnd, GO, POPUP_AREA, "board", "Go")
         _wait_for_board(bot, hwnd)
         _refresh_quests(bot, hwnd)
         _start_commission(bot, hwnd)

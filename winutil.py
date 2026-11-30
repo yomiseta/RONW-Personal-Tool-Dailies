@@ -191,7 +191,10 @@ def find_launcher_window(skip_pid=None):
 def find_game_window(skip_pid=None):
     """The main game window.
     It is matched by title, or by the game's window class because the title is blank while loading.
-    A title without the colon only counts when the window is not the launcher."""
+    A title without the colon only counts when the window is not the launcher.
+    The launcher's program also opens smaller windows with the same class (advertisements), so when
+    several windows match, the real game window (title with a colon) wins, then the largest one."""
+    best, best_key = None, None
     for hwnd in _all_windows():
         if not user32.IsWindowVisible(hwnd):
             continue
@@ -204,12 +207,17 @@ def find_game_window(skip_pid=None):
         by_class = cls == GAME_CLASS
         if not (by_title or by_class):
             continue
-        if by_class and not by_title and not user32.IsIconic(hwnd):
+        if user32.IsIconic(hwnd):
+            area = 1
+        else:
             _, _, w, h = get_rect(hwnd)
-            if w < 400 or h < 300:
+            if by_class and not by_title and (w < 400 or h < 300):
                 continue  # a small helper window, not the game
-        return hwnd
-    return None
+            area = w * h
+        key = (with_colon, area)
+        if best_key is None or key > best_key:
+            best, best_key = hwnd, key
+    return best
 
 
 def root_window_at(x, y):
@@ -314,6 +322,33 @@ def restore(hwnd):
 def close_window(hwnd):
     """Asks a window to close, the same as its close button."""
     user32.PostMessageW(hwnd, 0x0010, 0, 0)   # WM_CLOSE
+
+
+POPUP_MIN_SIZE = (300, 200)     # smaller windows are helpers, not pop-ups
+POPUP_MAX_RATIO = 0.7           # a pop-up is clearly smaller than the main game window
+
+
+def close_popup_windows(main_hwnd):
+    """Closes the advertisement windows that appear over the game. They come from the launcher's
+    program (not from the game itself) and share its title, "Ragnarok The New World", and window
+    class. A window counts when it is visible, is not the launcher window, has that title or class
+    and is clearly smaller than the main game window. Returns a description of each one closed."""
+    _, _, main_w, main_h = get_rect(main_hwnd)
+    closed = []
+    for hwnd in _all_windows():
+        if hwnd == main_hwnd or not user32.IsWindowVisible(hwnd) or _cloaked(hwnd):
+            continue
+        cls = _class(hwnd)
+        if cls == LAUNCHER_CLASS:
+            continue
+        if cls != GAME_CLASS and _norm(_title(hwnd)) != "ragnarokthenewworld":
+            continue
+        _, _, w, h = get_rect(hwnd)
+        if w < POPUP_MIN_SIZE[0] or h < POPUP_MIN_SIZE[1] or w * h >= main_w * main_h * POPUP_MAX_RATIO:
+            continue
+        closed.append(describe(hwnd))
+        close_window(hwnd)
+    return closed
 
 
 def kill_process(hwnd):

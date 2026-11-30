@@ -54,7 +54,7 @@ def run(bot, hwnd, daily):
 
     ingame.begin(bot, hwnd, "Peer Arena: checking the info window.")
     ingame.wait_word(bot, hwnd, POPUP_AREA, "arena", "Peer Arena info window")
-    ingame.click_fraction(bot, hwnd, GO, "Go")
+    ingame.press_go(bot, hwnd, GO, POPUP_AREA, "arena", "Go", then=(MAIN_AREA, "arena"))
 
     attempts = None   # known after the first read, and then from each result screen
     for _ in range(MAX_ROUNDS):

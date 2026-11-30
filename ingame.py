@@ -28,7 +28,15 @@ POLL = 0.5                                 # seconds between looks for a word
 TRIES = 10                                 # looks before the bot stops and reports
 MAX_ESC = 8                                # Esc presses allowed while returning to the game world
 
+GO_TRIES = 5                               # Go clicks before the bot stops
+GO_HOLD_MS = 100                           # how long the mouse button is held down on Go
+GO_LOOKS = 3                               # looks after each click for the window to change
+GO_POLL = 0.5                              # seconds between those looks
+
 _RATIO = re.compile(r"(\d+)\s*/\s*(\d+)")
+# OCR sometimes reads digits as look-alike letters, for example 0/1 as O/l.
+_LOOKALIKE = str.maketrans({"O": "0", "o": "0", "D": "0", "I": "1", "l": "1", "|": "1", "S": "5", "B": "8"})
+_RATIO_LOOSE = re.compile(r"([0-9OoDIl|SB]{1,3})\s*[/\\]\s*([0-9OoDIl|SB]{1,3})")
 
 
 def require_assets(*extra):
@@ -87,19 +95,27 @@ def clear_loot(bot, hwnd):
     return closed
 
 
+def close_ads(bot, hwnd):
+    """Closes advertisement windows the game may open over itself."""
+    for text in winutil.close_popup_windows(hwnd):
+        bot.log(f"Extra game window closed ({text}).", "WARN")
+        bot.sleep(0.5)
+
+
 def begin(bot, hwnd, text):
-    """Start of a step: closes item pop-ups first, then logs what the step does."""
+    """Start of a step: closes extra windows and item pop-ups first, then logs what the step does."""
+    close_ads(bot, hwnd)
     clear_loot(bot, hwnd)
     bot.log(text)
 
 
 # ----- clicking -----
-def click_fraction(bot, hwnd, point, what):
+def click_fraction(bot, hwnd, point, what, hold_ms=None):
     """Clicks a fixed point of the game window, exactly, with no random offset."""
     x, y = screen_point(hwnd, *point)
     winutil.activate(hwnd)
     bot.sleep(random.uniform(0.1, 0.2))
-    inputs.click_point(bot, hwnd, x, y)
+    inputs.click_point(bot, hwnd, x, y, hold_ms=hold_ms)
     bot.log(f"{what}: clicked at x={x}, y={y}.")
 
 
@@ -110,6 +126,25 @@ def click_word(bot, hwnd, rect, what):
     bot.sleep(random.uniform(0.1, 0.2))
     inputs.click_point(bot, hwnd, x, y)
     bot.log(f"{what}: clicked at x={x}, y={y}.")
+
+
+def press_go(bot, hwnd, point, area, word, what="Go", then=None):
+    """Clicks Go, then watches whether it worked. The click worked when the window's title word is
+    gone, or when the window that Go opens is showing (`then` = (area, word)). The old window can stay
+    on screen for a moment while the next one loads, so it is looked at a few times before Go is
+    clicked again."""
+    for attempt in range(1, GO_TRIES + 1):
+        click_fraction(bot, hwnd, point, what, hold_ms=GO_HOLD_MS)
+        for _ in range(GO_LOOKS):
+            bot.sleep(GO_POLL)
+            if then and find_word(read_words(bot, hwnd, then[0]), then[1]) is not None:
+                return
+            if find_word(read_words(bot, hwnd, area), word) is None:
+                return
+        if attempt < GO_TRIES:
+            bot.log(f"{what}: the window is still open, so the click did not register. "
+                    f"Clicking again ({attempt}/{GO_TRIES - 1}).", "WARN")
+    raise Halt(f"Stopped: the window ('{word}') stayed open after {GO_TRIES} clicks on {what}.")
 
 
 def press_esc(bot, hwnd):
@@ -171,29 +206,45 @@ def wait_image(bot, hwnd, area, icon, what, threshold=0.7, ref_width=LOOT_REF_WI
     raise Halt(f"Stopped: the picture '{icon.name}' was not detected ({what}) after {TRIES} tries.")
 
 
+def _parse_ratio(text):
+    """A number pair such as 0/1 from OCR text, as (first, second), or None. Look-alike letters count."""
+    found = _RATIO.search(text)
+    if found:
+        return int(found.group(1)), int(found.group(2))
+    for found in _RATIO_LOOSE.finditer(text):
+        first, second = found.group(1), found.group(2)
+        if not any(ch.isdigit() for ch in first + second):
+            continue
+        first, second = first.translate(_LOOKALIKE), second.translate(_LOOKALIKE)
+        if first.isdigit() and second.isdigit():
+            return int(first), int(second)
+    return None
+
+
 def wait_ratio(bot, hwnd, area, what, accept=None, poll=POLL):
     """Reads a number pair such as 5/5 from an area, every half second, up to 10 times.
     Returns (first, second). `accept(first, second)` can reject a reading that is not the expected one yet."""
+    text = ""
     for attempt in range(1, TRIES + 1):
         text = " ".join(w.text for w in read_words(bot, hwnd, area))
-        found = _RATIO.search(text)
-        if found:
-            first, second = int(found.group(1)), int(found.group(2))
-            if accept is None or accept(first, second):
-                return first, second
+        found = _parse_ratio(text)
+        if found and (accept is None or accept(*found)):
+            return found
         if attempt < TRIES:
             clear_loot(bot, hwnd)
             bot.sleep(poll)
-    raise Halt(f"Stopped: the numbers ({what}) could not be read after {TRIES} tries.")
+    raise Halt(f"Stopped: the numbers ({what}) could not be read after {TRIES} tries. "
+               f"Text read: '{text[:60]}'")
 
 
 # ----- back to the game world -----
 def ensure_world(bot, hwnd):
     """Presses Esc until the game world is on screen. The screen is read before each press, so Esc is
     never pressed once the world is showing.
-    The world is recognised by the "UTC+" text and the inventory icon, the Game Menu by "Settings" or
-    "Casual". When the world's markers are hidden, Esc is the test: it closes whatever is on top, and
-    when nothing is left it opens the Game Menu. A menu that opened and closed means the world is clear."""
+    The world is recognised by the HP colour, the SP colour and the inventory icon, the Game Menu by
+    "Settings" or "Casual". When the world's markers are hidden, Esc is the test: it closes whatever is
+    on top, and when nothing is left it opens the Game Menu. A menu that opened and closed means the
+    world is clear."""
     menu_seen = False
     for _ in range(MAX_ESC):
         state = scene.screen_state(bot, hwnd)
