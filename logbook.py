@@ -1,4 +1,5 @@
 """Keeps the lines shown in the console and saves them, with a screenshot of the game, when a run ends."""
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -42,6 +43,14 @@ class LogFile:
         except Exception as err:
             self.add(f"Screenshot: failed ({type(err).__name__}).")
             return False
+        
+    def snapshot(self, game_hwnd, account):
+        """Saves a picture of the game window as it is right now, named after the account. Used at the
+        moment a problem makes the bot skip an account. Returns the file name, or None."""
+        FOLDER.mkdir(exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", account) or "account"
+        path = FOLDER / f"{datetime.now().strftime('%Y_%m_%d_%H%M%S')}_{safe}_error.png"
+        return path.name if self._screenshot(game_hwnd, path) else None
 
     def save(self, game_hwnd=None):
         """Writes the screenshot first, so its file name is part of the log, then the log itself.

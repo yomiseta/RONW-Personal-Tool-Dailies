@@ -9,16 +9,16 @@ Screens, in the order they are recognised:
   title screen      "Tap" below the logo                     -> tap the screen
   reward window     "Congrats" / "Tap blank area to close"   -> click it
   character select  "Continue Adventure" is visible          -> pick the first character, continue
-  game world        "UTC+" clock text or the inventory icon, or the Game Menu -> close pop-ups, clear the menu
-  anything else     loading or unknown                       -> wait (no key is pressed)
+  offline battle    "Info" window after Continue Adventure   -> Confirm
+  game world        HP colour + SP colour + inventory icon, or the Game Menu -> close pop-ups, clear the menu
+  death screen      "Revive" on its button                   -> Return to save point
+  anything else     loading or unknown                       -> wait
 
-The Recent News window and the title screen are found with two small, quick reads instead of a
-full read of the window, so they are handled as soon as they appear. Right after the title screen
-is tapped, only the small "Lv." area is watched, so the first character is picked as soon as the
-character list shows.
-
-Once the character screen or the game world has been seen, the screen is followed with a quick
-read of its bottom strip only. The full window is read again when that shows nothing familiar.
+Right after Continue Adventure the bot waits for the game world in a fixed routine (_await_world):
+it waits 5 seconds and looks for the world markers; when they are not there it checks for the
+offline notice, the death screen and the reward window, and presses Esc once when none of them
+is showing. It then repeats this every second, up to WORLD_ROUNDS times. When the world still has
+not been found, WorldNotFound is raised and the workflow restarts the game.
 """
 import random
 import re
@@ -30,7 +30,7 @@ import inputs
 import scene
 import vision
 import winutil
-from errors import StepFailed
+from errors import Halt, StepFailed
 
 BASE = Path(__file__).parent
 CLOSE_X_ICON = BASE / "assets" / "close_x.png"
@@ -39,6 +39,7 @@ CLOSE_X_THRESHOLD = 0.5
 CLOSE_X_AREA = (0.0, 0.04, 1.0, 1.0)
 
 CONGRATS_AREA = (0.2, 0.15, 0.8, 0.65)   # middle of the window, as fractions of its size
+CONGRATS_TITLE_AREA = (0.43, 0.36, 0.58, 0.43)   # the "Congrats" ribbon of the reward window
 LEVEL_AREA = (0.04, 0.24, 0.30, 0.40)    # where the first character's "Lv." sits, as fractions of the window
 CONTINUE_POINT = (0.883, 0.828)          # Continue Adventure never moves, so it is clicked by position
 
@@ -49,6 +50,19 @@ TAP_POINT = (0.501, 0.704)                 # where the screen is tapped
 TAP_POLL = 0.5                             # seconds between looks for "Tap" after the news is closed
 TAP_POLLS = 10                             # looks before the normal flow takes over
 
+OFFLINE_TITLE_AREA = (0.475, 0.292, 0.527, 0.333)   # "Info" title of the Offline Battle notice
+OFFLINE_CONFIRM = (0.624, 0.691)                    # its Confirm button
+OFFLINE_LOOKS = 2               # quick looks for that notice right after Continue Adventure
+OFFLINE_LOOK_GAP = 0.7          # seconds before each of those looks
+
+FIRST_WORLD_WAIT = 5.0          # seconds after Continue Adventure before the world is looked for
+WORLD_ROUNDS = 20               # further looks, one second apart, before the game is restarted
+ROUND_WAIT = 1.0
+
+REVIVE_POINT = (0.786, 0.90)    # "Return to save point" on the Death screen
+REVIVE_WAIT = 2.0               # seconds to wait after it, before the game world is looked for again
+MAX_REVIVES = 5
+
 LEVEL_POLL = 0.3                # seconds between looks for the "Lv." text
 LEVEL_POLLS = 20                # looks per attempt
 SAME_SPOT = 3                   # pixels the "Lv." may differ between two looks and still count as still
@@ -56,17 +70,19 @@ CONTINUE_DELAY = 0.7            # seconds between selecting the character and pr
 CONTINUE_RETRY_AFTER = 6        # seconds before Continue Adventure is pressed again
 LOAD_TIMEOUT = 150              # seconds the world may take to load after Continue Adventure
 WORLD_RECHECK = 0.5             # seconds to look again before acting in the game world
-FAST_MISS_LIMIT = 16            # quick looks in a row that may find nothing before the slower reads are done
-LOAD_POLL = 0.3                 # seconds between quick looks while the world loads
-REVIVE_POINT = (0.786, 0.90)    # "Return to save point" on the Death screen
-REVIVE_WAIT = 2.0               # seconds to wait after it, before the game world is looked for again
-MAX_REVIVES = 5
 MAX_RESIZES = 4
 MAX_MISFITS = 6                 # times in a row the window may need re-fitting before giving up
 MAX_UNKNOWN = 60                # unrecognised looks (about a second apart) before the bot gives up
 MAX_POPUPS = 12
 MAX_MENU_ESC = 20
 MAX_MENU_CLOSE = 3
+
+MENU_OPEN_WAIT = 0.5     # seconds for the Game Menu to slide in after Esc
+MENU_CLOSE_WAIT = 0.8    # seconds for it to slide out after Esc
+
+
+class WorldNotFound(Halt):
+    """The game world was not found after Continue Adventure. The workflow restarts the game once."""
 
 
 class CharacterState:
@@ -75,6 +91,7 @@ class CharacterState:
     def __init__(self):
         self.use_strip = False        # the quick bottom-strip read is used once the game has got past the title
         self.just_tapped = False      # the title screen was just tapped: go straight to the character list
+        self.awaiting_world = False   # Continue Adventure was pressed: _await_world looks for the world
         self.fast_misses = 0
         self.resizes = 0
         self.misfits = 0
@@ -82,6 +99,7 @@ class CharacterState:
         self.continue_clicked_at = None
         self.unknown_count = 0
         self.popups_closed = 0
+        self.popups_scanned = False   # the pop-up X search already ran in this round
         self.world_stable = False     # the world markers were seen once and are being checked a second time
         self.menu_esc = 0
         self.menu_seen = False        # the Game Menu was opened by us and still has to be closed
@@ -183,6 +201,23 @@ def _close_reward_popup(bot, hwnd, rect, words, st):
     return True
 
 
+def _close_congrats_ribbon(bot, hwnd, st):
+    """The reward window is also recognised by its big "Congrats" ribbon, which lies outside the
+    bottom strip. Only the ribbon is read, so it is quick. Returns True when the window was closed."""
+    words = vision.ocr_words(bot, vision.region(winutil.get_rect(hwnd), *CONGRATS_TITLE_AREA), "both")
+    hits = [w for w in words if "congrat" in vision.norm(w.text)]
+    if not hits:
+        return False
+    st.unknown_count = 0
+    st.fast_misses = 0
+    winutil.activate(hwnd)
+    bot.sleep(random.uniform(0.1, 0.2))
+    inputs.click_rect(bot, hwnd, _rect_of(hits[0]), jitter=0.15)
+    bot.log("Reward window (Congrats) closed with a click on its ribbon.")
+    bot.sleep(random.uniform(0.6, 0.9))
+    return True
+
+
 # ----- Recent News and the title screen -----
 def _read_area(bot, hwnd, area):
     """OCR of one small part of the game window. This is much quicker than reading the whole window."""
@@ -268,6 +303,30 @@ def _select_first_character(bot, hwnd, st):
     return False
 
 
+def _offline_popup_showing(bot, hwnd):
+    """True when the "Info" window of the Offline Battle notice is showing ("... Logging in with any
+    character will stop it. Do you want to continue?")."""
+    words = _read_area(bot, hwnd, OFFLINE_TITLE_AREA)
+    return any(re.fullmatch(r"[il1]nfo\w?", vision.norm(w.text)) for w in words)
+
+
+def _confirm_offline(bot, hwnd, st):
+    x, y = _click_fraction(bot, hwnd, OFFLINE_CONFIRM)
+    st.continue_clicked_at = time.monotonic()
+    bot.log(f"Offline Battle notice: Confirm clicked at x={x}, y={y}.")
+
+
+def _offline_check(bot, hwnd, st):
+    """A quick look right after Continue Adventure, because the game may ask first whether the
+    offline battle may be stopped. Confirms it when it does. Returns True when it did."""
+    for _ in range(OFFLINE_LOOKS):
+        bot.sleep(OFFLINE_LOOK_GAP)
+        if _offline_popup_showing(bot, hwnd):
+            _confirm_offline(bot, hwnd, st)
+            return True
+    return False
+
+
 def _character_select(bot, hwnd, st):
     if st.continue_clicked_at is not None and time.monotonic() - st.continue_clicked_at < CONTINUE_RETRY_AFTER:
         bot.sleep(1.0)  # the button was just pressed, give the game time to react
@@ -285,6 +344,55 @@ def _character_select(bot, hwnd, st):
     inputs.click_point(bot, hwnd, x, y, hover_ms=150)
     st.continue_clicked_at = time.monotonic()
     bot.log(f"Continue Adventure clicked at x={x}, y={y}. Waiting for the game world...")
+    _offline_check(bot, hwnd, st)
+    st.awaiting_world = True
+
+
+# ----- waiting for the game world after Continue Adventure -----
+def _handle_login_screens(bot, hwnd, st):
+    """What can be in the way while the world is expected. Returns True when one of them was
+    dealt with, which means Esc must not be pressed this round."""
+    if _offline_popup_showing(bot, hwnd):           # missed by the quick look after Continue Adventure
+        _confirm_offline(bot, hwnd, st)
+        bot.sleep(FIRST_WORLD_WAIT)
+        return True
+    if _revive(bot, hwnd, st):                      # the character is dead
+        return True
+    if _close_congrats_ribbon(bot, hwnd, st):       # the Congrats window, found by its ribbon
+        return True
+    rect, words = scene.read_strip(bot, hwnd)
+    if _close_reward_popup(bot, hwnd, rect, words, st):   # the Congrats window
+        return True
+    if _continue_button(words):                     # still on the character screen
+        _character_select(bot, hwnd, st)
+        return True
+    return False
+
+
+def _await_world(bot, hwnd, st):
+    """Waits FIRST_WORLD_WAIT seconds after Continue Adventure and looks for the world markers. When
+    they are not there, the offline notice, the death screen and the reward window are checked, and
+    Esc is pressed once when none of them is showing (it closes whatever may be covering the world).
+    The same is repeated every second, WORLD_ROUNDS times. Raises WorldNotFound after that."""
+    clicked_at = st.continue_clicked_at if st.continue_clicked_at is not None else time.monotonic()
+    for number in range(WORLD_ROUNDS + 1):
+        if number == 0:
+            bot.sleep(max(FIRST_WORLD_WAIT - (time.monotonic() - clicked_at), 0.0))
+        else:
+            bot.sleep(ROUND_WAIT)
+        if scene.world_visible(bot, hwnd):
+            st.awaiting_world = False
+            st.use_strip = True
+            st.unknown_count = 0
+            bot.log("The game world was detected.")
+            return
+        if number == WORLD_ROUNDS:
+            break
+        if not _handle_login_screens(bot, hwnd, st):
+            bot.log(f"The game world is not detected yet. Esc pressed ({number + 1}/{WORLD_ROUNDS}).")
+            _press_escape(bot, hwnd)
+    raise WorldNotFound(f"The game world was not detected after Continue Adventure "
+                        f"(waited {FIRST_WORLD_WAIT:g} seconds and looked {WORLD_ROUNDS} more times).")
 
 
 # ----- game world -----
@@ -297,10 +405,14 @@ def _game_world(bot, hwnd, state, st):
         st.menu_close_tries += 1
         st.menu_seen = True
         _press_escape(bot, hwnd)
+        bot.sleep(MENU_CLOSE_WAIT)    # the menu slides out before the next look
         return
 
     rect = winutil.get_rect(hwnd)
-    popup = _find_popup_x(bot, rect) if st.popups_closed < MAX_POPUPS else None
+    popup = None
+    if not st.popups_scanned and st.popups_closed < MAX_POPUPS:
+        st.popups_scanned = True      # the search costs an OCR pass, so it runs once per round
+        popup = _find_popup_x(bot, rect)
     if popup:
         winutil.activate(hwnd)
         bot.sleep(random.uniform(0.1, 0.2))
@@ -310,6 +422,7 @@ def _game_world(bot, hwnd, state, st):
         bot.sleep(random.uniform(0.5, 0.8))
         st.menu_seen = False
         st.world_stable = False
+        st.popups_scanned = False     # another pop-up may follow, so search again
         return
 
     if not st.world_stable:
@@ -319,7 +432,8 @@ def _game_world(bot, hwnd, state, st):
         bot.sleep(WORLD_RECHECK)
         # The reward window (Congrats) can sit over the world, and only a click closes it.
         strip_rect, strip_words = scene.read_strip(bot, hwnd)
-        _close_reward_popup(bot, hwnd, strip_rect, strip_words, st)
+        if _close_reward_popup(bot, hwnd, strip_rect, strip_words, st):
+            st.popups_scanned = False
         return
 
     if st.menu_seen:
@@ -334,7 +448,7 @@ def _game_world(bot, hwnd, state, st):
     if st.menu_esc > MAX_MENU_ESC:
         raise StepFailed("The Game Menu never opened. Something is blocking the game world.")
     _press_escape(bot, hwnd)
-    bot.sleep(0.2)  # the menu slides in, it is read on the next look
+    bot.sleep(MENU_OPEN_WAIT)         # the menu slides in, it is checked on the next look
 
 
 def _revive(bot, hwnd, st):
@@ -401,6 +515,11 @@ def advance(bot, hwnd, st):
         bot.log(f"Extra game window closed ({text}).", "WARN")
         bot.sleep(0.5)
 
+    # Continue Adventure was pressed: wait for the game world in the fixed routine.
+    if st.awaiting_world:
+        _await_world(bot, hwnd, st)
+        return
+
     # Right after the title screen was tapped, only the small "Lv." area is watched. No other
     # screen is read, so the first character is picked as soon as the list appears.
     if st.just_tapped and not st.use_strip:
@@ -418,23 +537,13 @@ def advance(bot, hwnd, st):
 
     # Quick looks, used once the game has got past the title screen.
     if st.use_strip:
-        loading = (st.continue_clicked_at is not None and
-                   time.monotonic() - st.continue_clicked_at < LOAD_TIMEOUT)
-        acting = st.world_stable or st.menu_seen or st.menu_esc or st.popups_closed   # the world was reached already
-        if loading and not acting:
-            # Still loading: only the world is looked for, by colour and one picture, which costs no OCR.
-            state = "world" if scene.world_visible(bot, hwnd) else None
-        else:
-            state = scene.screen_state(bot, hwnd)
+        state = scene.screen_state(bot, hwnd, assume_menu=st.menu_esc > 0)
         if state:
-            st.fast_misses = st.unknown_count = 0
+            st.unknown_count = 0
             return _game_world(bot, hwnd, state, st)
-        if loading and st.fast_misses < FAST_MISS_LIMIT:
-            st.fast_misses += 1
-            bot.sleep(LOAD_POLL)   # still loading: look again soon
-            return
-        st.fast_misses = 0   # nothing familiar for a while: the slower reads below
         if _revive(bot, hwnd, st):
+            return
+        if _close_congrats_ribbon(bot, hwnd, st):
             return
         rect, words = scene.read_strip(bot, hwnd)
         if _close_reward_popup(bot, hwnd, rect, words, st):
@@ -467,7 +576,7 @@ def advance(bot, hwnd, st):
         bot.sleep(random.uniform(0.4, 0.6))
         return
 
-    state = scene.screen_state(bot, hwnd)
+    state = scene.screen_state(bot, hwnd, assume_menu=st.menu_esc > 0)
     if state:
         st.use_strip = True
         st.unknown_count = 0

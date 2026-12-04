@@ -5,3 +5,4 @@ Accounts.ini
 *.log
 Logs/
 daily_progress.json
+remote_key.txt

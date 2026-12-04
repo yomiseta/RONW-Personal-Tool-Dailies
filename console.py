@@ -1,5 +1,7 @@
 """The console window: control buttons, skin, log and the ACTION status bar."""
+import collections
 import queue
+import threading
 import time
 import tkinter as tk
 from tkinter import filedialog
@@ -8,6 +10,7 @@ import accounts_window
 import actions
 import config_window
 import picker
+import remote
 import screen
 import settings
 import skin
@@ -28,6 +31,11 @@ class Console:
         self.automation = None
         self.settings = settings.load()
         self.ui_queue = queue.Queue()  # messages from the worker thread to the GUI thread
+        self.history = collections.deque(maxlen=800)   # the log lines, for the remote control page
+        self.history_lock = threading.Lock()
+        self._line_number = 0
+        self.action_text = actions.IDLE
+
 
         # The console takes the left quarter of the work area (the screen minus the taskbar).
         left, top, right, bottom = screen.get_work_area()
@@ -55,6 +63,7 @@ class Console:
             self.root, self.settings, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
         self.config_window = config_window.ConfigWindow(
             self.root, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
+        self.remote = remote.start_if_enabled(self)    # the phone page, only when REMOTE = on in config.ini
 
     # ---------- layout ----------
     def _build_top(self):
@@ -119,10 +128,15 @@ class Console:
     # ---------- messages from any thread ----------
     def log(self, message, level="INFO"):
         """Adds a line to the log. Safe to call from any thread."""
-        self.ui_queue.put(("log", time.strftime("%H:%M:%S"), level, message))
+        stamp = time.strftime("%H:%M:%S")
+        with self.history_lock:    # the remote control page reads the same lines
+            self._line_number += 1
+            self.history.append((self._line_number, stamp, level, message))
+        self.ui_queue.put(("log", stamp, level, message))
 
     def set_action(self, text):
         """Changes the text of the ACTION bar. Safe to call from any thread."""
+        self.action_text = text
         self.ui_queue.put(("action", text))
 
     def _drain_queue(self):
@@ -156,6 +170,25 @@ class Console:
             self.stopping = False
             self.automation = None
             self._refresh_buttons()
+        elif kind == "remote":  # a button pressed on the phone page
+            self._remote_command(item[1])
+
+    def _remote_command(self, command):
+        """Carries out a command of the phone page like the matching button, and only when it makes
+        sense in the current state, so a late or repeated tap does nothing."""
+        self.log(f"Remote control: {command}.", "INFO")
+        if command == "start" and self.state == IDLE:
+            if not self.settings.get("launcher_path"):
+                self.log("Remote control: the launcher is not selected yet. Press START on the PC once.", "WARN")
+                return
+            self.on_start_stop()
+        elif command == "stop" and self.state != IDLE and not self.stopping:
+            self.on_start_stop()
+        elif command == "pause" and self.state == RUNNING:
+            self.on_pause()
+        elif command == "resume" and self.state == PAUSED:
+            self.on_pause()
+        
 
     # ---------- buttons ----------
     def _refresh_buttons(self):

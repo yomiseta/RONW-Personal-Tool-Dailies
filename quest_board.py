@@ -427,6 +427,7 @@ def _watch(bot, hwnd, daily, can_restart, board_started):
     still = 0            # looks in a row with the same coordinates
     was_moving = False
     clicks = {}          # clicks made on each marker because the character stood still
+    resume = False       # set after a revive: the next marker is clicked without waiting for stillness
     for check in range(1, MAX_CHECKS + 1):
         started = time.monotonic()
         ingame.clear_loot(bot, hwnd)
@@ -449,6 +450,12 @@ def _watch(bot, hwnd, daily, can_restart, board_started):
             clicks.clear()   # it is moving again, so any earlier click worked
         else:
             was_moving = False
+            if ingame.revive_if_dead(bot, hwnd):
+                # Back at the save point: the quest must be resumed by clicking its marker again.
+                resume, last_coords, still, current = True, None, 0, None
+                clicks.clear()
+                bot.sleep(2.0)
+                continue
             if check == 1:
                 hit, seen = first, ""
             else:
@@ -472,17 +479,18 @@ def _watch(bot, hwnd, daily, can_restart, board_started):
                 if marker != current:
                     current = marker
                     bot.log(f"Quest Board: the quest is '{marker}'.")
-                if still >= STILL_CHECKS:
+                if still >= STILL_CHECKS or resume:
                     made = clicks.get(marker, 0)
                     if made >= CLICKS_PER_MARKER:
                         raise Halt(f"Stopped: the character is not moving after {CLICKS_PER_MARKER} clicks "
                                    f"on the marker '{marker}' (coordinates {coords[0]}, {coords[1]}).")
                     clicks[marker] = made + 1
-                    bot.log(f"Quest Board: the character has not moved for {STILL_CHECKS * CHECK_EVERY} "
-                            f"seconds (at {coords[0]}, {coords[1]}). Clicking the marker "
+                    why = ("The character was revived" if resume
+                           else f"The character has not moved for {STILL_CHECKS * CHECK_EVERY} seconds")
+                    bot.log(f"Quest Board: {why} (at {coords[0]}, {coords[1]}). Clicking the marker "
                             f"({made + 1}/{CLICKS_PER_MARKER}).", "WARN")
                     ingame.click_word(bot, hwnd, rect, f"Quest marker '{marker}'")
-                    still = 0
+                    still, resume = 0, False
         bot.sleep(max(CHECK_EVERY - (time.monotonic() - started), 1.0))
     raise Halt(f"Stopped: the Quest Board is still not finished after {MAX_CHECKS} looks.")
 

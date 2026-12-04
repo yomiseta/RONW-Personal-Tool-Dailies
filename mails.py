@@ -24,21 +24,44 @@ MIN_SPACE = 10         # mails are deleted when this many places or fewer are fr
 CLAIM_WAIT = 1.0       # seconds after Claim All for the reward pop-up
 DELETE_WAIT = 1.0      # seconds after Delete Read
 FRIENDS_LOOKS = 3      # looks for the Friends window after the Mail window is closed
+OPEN_TRIES = 5         # clicks on the Chat and Mail icon before giving up
+OPEN_HOLD_MS = 100     # how long the icon is held down on each click
+OPEN_LOOKS = 3         # looks for the window after each click (about 0.5 s apart)
+
+RECENT_AREA = (0.055, 0.040, 0.140, 0.080)         # "Recent" tab of the social window
+SOCIAL_MAIL_BUTTON = (0.026, 0.938)                # envelope at the bottom left of the social window
 
 
-def _which_window(bot, hwnd):
-    """The window the Chat and Mail icon opened: "mail", "friends" or "chat". The Mail window is
-    checked first, because the Friends window can be seen dimmed behind it."""
+def _window_showing(bot, hwnd, looks):
+    """The window the Chat and Mail icon opened: "mail", "friends", "chat" or "recent", or None
+    when none shows within the given number of looks. The Mail window is checked first, because
+    the Friends window can be seen dimmed behind it."""
     checks = (("mail", MAIL_TITLE_AREA, "mail"), ("friends", FRIENDS_AREA, "friends"),
-              ("chat", CHAT_BACK_AREA, "back"))
-    for attempt in range(1, ingame.TRIES + 1):
+              ("chat", CHAT_BACK_AREA, "back"), ("recent", RECENT_AREA, "recent"))
+    for look in range(1, looks + 1):
         for name, area, target in checks:
             if steps.has_text(bot, hwnd, area, target):
                 return name
-        if attempt < ingame.TRIES:
+        if look < looks:
             ingame.clear_loot(bot, hwnd)
             bot.sleep(ingame.POLL)
-    raise ingame.Halt("Stopped: no Mail, Friends or Chat window was detected after the Chat and Mail icon was clicked.")
+    return None
+
+
+def _open_window(bot, hwnd):
+    """Presses the Chat and Mail icon until one of its windows opens. The game sometimes ignores
+    a quick click, so the icon is held a little longer and pressed again when nothing opened."""
+    for attempt in range(1, OPEN_TRIES + 1):
+        if attempt == 1:
+            ingame.begin(bot, hwnd, "Mail: clicking the Chat and Mail icon.")
+        else:
+            ingame.clear_loot(bot, hwnd)
+        ingame.click_fraction(bot, hwnd, CHAT_MAIL_ICON, "Chat and Mail icon", hold_ms=OPEN_HOLD_MS)
+        window = _window_showing(bot, hwnd, OPEN_LOOKS)
+        if window:
+            return window
+        bot.log(f"Mail: no window opened after click {attempt} of {OPEN_TRIES}.", "WARN")
+    raise ingame.Halt("Stopped: no Mail, Friends, Chat or Recent window was detected after the Chat and Mail icon was clicked.")
 
 
 def _check_space(bot, hwnd, name):
@@ -82,34 +105,47 @@ def _claim(bot, hwnd, name, badge_area, tab_point):
 
 
 def _close_mail(bot, hwnd):
-    """Closes the Mail window. The Friends window behind it may show next."""
+    """Closes the Mail window. The Friends or social window behind it may show next."""
     ingame.begin(bot, hwnd, "Mail: closing the window.")
     ingame.click_fraction(bot, hwnd, MAIL_CLOSE, "Close the mail window")
     bot.sleep(0.8)
     for look in range(1, FRIENDS_LOOKS + 1):
-        if steps.has_text(bot, hwnd, FRIENDS_AREA, "friends"):
+        if steps.has_text(bot, hwnd, FRIENDS_AREA, "friends") or steps.has_text(bot, hwnd, RECENT_AREA, "recent"):
             ingame.click_fraction(bot, hwnd, HIDE_FRIENDS, "Hide the Friends window")
             bot.sleep(1.0)
             break
         if look < FRIENDS_LOOKS:
             bot.sleep(ingame.POLL)
-    ingame.ensure_world(bot, hwnd)    # presses Esc only while the game world is not showing
+    ingame.ensure_world(bot, hwnd)
+
+
+def _mail_from_social(bot, hwnd):
+    """The social window (Recent / Contacts) opened instead of Mail. Its envelope button leads to
+    the Mail window. Returns "mail" when the Mail window opened, otherwise "recent"."""
+    ingame.begin(bot, hwnd, "Mail: the social window opened. Pressing its mail button.")
+    ingame.click_fraction(bot, hwnd, SOCIAL_MAIL_BUTTON, "Mail button", hold_ms=OPEN_HOLD_MS)
+    bot.sleep(0.8)
+    if _window_showing(bot, hwnd, 3) == "mail":
+        return "mail"
+    bot.log("Mail: the mail button did not open the Mail window.", "WARN")
+    return "recent"
 
 
 def run(bot, hwnd, daily):
     steps.need_assets(MAIL_BADGE.name)
 
-    ingame.begin(bot, hwnd, "Mail: clicking the Chat and Mail icon.")
-    ingame.click_fraction(bot, hwnd, CHAT_MAIL_ICON, "Chat and Mail icon")
-    window = _which_window(bot, hwnd)
+    window = _open_window(bot, hwnd)
     bot.log(f"Mail: the {window} window opened.")
+
+    if window == "recent":
+        window = _mail_from_social(bot, hwnd)    # "mail" when its envelope opened the Mail window
 
     if window == "mail":
         _claim(bot, hwnd, "System", SYSTEM_BADGE_AREA, None)
         _claim(bot, hwnd, "Guild", GUILD_BADGE_AREA, GUILD_TAB)
         _close_mail(bot, hwnd)
-    elif window == "friends":
-        # No new mails: the Friends window opens instead.
+    elif window in ("friends", "recent"):
+        # No new mails: the Friends or social window stays open.
         ingame.click_fraction(bot, hwnd, HIDE_FRIENDS, "Hide the Friends window")
         bot.sleep(1.0)
         ingame.ensure_world(bot, hwnd)

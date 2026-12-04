@@ -111,3 +111,17 @@ def save(values):
 
 def guild_dailies_wait_seconds():
     return get("GUILD_DAILIES_WAIT_SECONDS")
+
+
+def remote_enabled():
+    """True when config.ini has REMOTE = on (also 1, yes or true). Read at every start of the program."""
+    return _read_raw().get("remote", "off").strip().lower() in ("1", "on", "yes", "true")
+
+
+def remote_port():
+    """The port of the remote control page, 8765 unless REMOTE_PORT in config.ini says otherwise."""
+    try:
+        port = int(_read_raw().get("remote_port", "").strip())
+    except ValueError:
+        return 8765
+    return port if 1024 <= port <= 65535 else 8765

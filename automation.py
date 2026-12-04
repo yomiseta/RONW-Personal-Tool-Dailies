@@ -4,6 +4,7 @@ Every step goes through sleep(), wait_until() or checkpoint(). Those are the pla
 where PAUSE blocks the worker and STOP ends it.
 """
 import os
+import re
 import threading
 import time
 import traceback
@@ -12,16 +13,19 @@ import accounts
 import actions
 import daily_goals
 import goals
+import ingame
 import launcher
 import logbook
 import progress
 import settings
 import winutil
+from character import WorldNotFound
 from errors import Halt, Stopped, StepFailed
 
 
 GOAL_TIMEOUT = 900     # seconds one goal may take before the bot gives up
 MAX_FAILURES = 3       # failed passes in a row before the goal is abandoned
+MAX_POPUP_RESCUES = 2  # times per goal that a stray pop-up may be closed before the bot gives up
 CLOSE_WAIT = 20        # seconds the game gets to close by itself before its process is ended
 
 
@@ -123,17 +127,36 @@ class Automation:
     # ----- goals -----
     def _set_goal(self, title):
         self.action = title   # the goal loop compares against this, so it stays the plain title
-        if self.account and self.account.lower() not in title.lower():
+        named = self.account and re.search(rf"\b{re.escape(self.account)}\b", title, re.IGNORECASE)
+        if self.account and not named:
             self.set_action(f"{self.account} - {title}")
         else:
             self.set_action(title)
 
+    def _close_stray_popup(self):
+        """Last check before a goal is given up: a pop-up inside the game may be covering the screen.
+        Returns True when its X was clicked."""
+        hwnd = goals.game_window()
+        if hwnd is None:
+            return False
+        try:
+            return ingame.close_stray_popup(self, hwnd)
+        except StepFailed:
+            return False
+
+    def _rescued(self, goal, rescues):
+        """True when a stray pop-up was found and closed, so the goal may be tried again."""
+        return (getattr(goal, "in_game", False) and rescues < MAX_POPUP_RESCUES
+                and self._close_stray_popup())
+
     def pursue(self, goal):
         """Works on one goal until it is verified as done.
-        The goal is re-checked from the screen on every pass, so the bot never assumes a step worked."""
+        The goal is re-checked from the screen on every pass, so the bot never assumes a step worked.
+        Before a goal is given up, the screen is checked once for a stray pop-up that may be the cause."""
         self._set_goal(goal.title)
         started = time.monotonic()
         failures = 0
+        rescues = 0
         while self.action == goal.title:
             started += self.checkpoint()
             if goal.is_done(self):
@@ -144,11 +167,23 @@ class Automation:
             try:
                 goal.step(self)
                 failures = 0
-            except Halt:
+            except WorldNotFound:
+                raise   # the workflow restarts the game
+            except Halt as err:
+                if self._rescued(goal, rescues):
+                    rescues += 1
+                    failures = 0
+                    self.log(f"A pop-up was covering the game and was closed. Trying again. ({err})", "WARN")
+                    continue
                 raise   # a problem that repeating cannot fix: stop right away
             except StepFailed as err:
                 failures += 1
                 if failures >= MAX_FAILURES:
+                    if self._rescued(goal, rescues):
+                        rescues += 1
+                        failures = 0
+                        self.log(f"A pop-up was covering the game and was closed. Trying again. ({err})", "WARN")
+                        continue
                     raise
                 self.log(f"{err} Trying again ({failures}/{MAX_FAILURES - 1})...", "WARN")
                 self.sleep(2.0)
@@ -184,6 +219,35 @@ class Automation:
                 pending.append(acc)
         return queue, pending
 
+    def _snapshot_error(self, name):
+        """A picture of the game at the moment of the problem. Returns the file name, or None."""
+        try:
+            return self._logbook.snapshot(goals.game_window(), name)
+        except Exception:
+            return None
+
+    def _login(self, acc):
+        """Logs the account in. When the game world is not found, the game is closed and opened once
+        more. When that fails as well, WorldNotFound goes to the caller, which skips the account."""
+        try:
+            self.pursue(goals.LoginGoal(acc.name, acc.password))
+        except WorldNotFound as err:
+            self.log(f"{err} Restarting the game...", "WARN")
+            self._close_game("Closing the game to open it again...")
+            self.pursue(goals.LoginGoal(acc.name, acc.password))
+
+    def _run_account(self, acc):
+        """Logs one account in and works through its daily activities."""
+        self._login(acc)
+        daily = daily_goals.DailyState.load(acc.name)
+        for key, goal_class, label, needs in daily_goals.ORDER:
+            if getattr(daily, key):
+                self.log(f"{label} was already done today. Skipped.")
+            elif needs and not getattr(daily, needs):
+                self.log(f"{label} is skipped: {needs.replace('_', ' ')} is not done.", "WARN")
+            else:
+                self.pursue(goal_class(daily))
+
     def _workflow(self):
         queue, pending = self._pending_accounts()
         if not pending:
@@ -195,22 +259,27 @@ class Automation:
         count = winutil.minimize_all(skip_pid=os.getpid())
         self.log(f"Minimized {count} window(s).")
         launcher.open_and_arrange(self, self.launcher_path)
+        skipped = []   # (account name, reason, screenshot file name) of the accounts that stopped because of a problem
         for number, acc in enumerate(pending, 1):
             self.log(f"Account {number} of {len(pending)}: {acc.name}")
             self.account = acc.name
-            self.pursue(goals.LoginGoal(acc.name, acc.password))
-            daily = daily_goals.DailyState.load(acc.name)
-            for key, goal_class, label, needs in daily_goals.ORDER:
-                if getattr(daily, key):
-                    self.log(f"{label} was already done today. Skipped.")
-                elif needs and not getattr(daily, needs):
-                    self.log(f"{label} is skipped: {needs.replace('_', ' ')} is not done.", "WARN")
-                else:
-                    self.pursue(goal_class(daily))
-            # The next goals (Monster Extermination) go here.
+            try:
+                self._run_account(acc)
+            except StepFailed as err:   # includes Halt; a STOP from the console is not caught here
+                shot = self._snapshot_error(acc.name)   # first, while the game still shows the problem
+                skipped.append((acc.name, str(err), shot))
+                self.log(f"{acc.name} is skipped because of a problem: {err}", "ERROR")
+                if shot:
+                    self.log(f"Screenshot of the problem saved: Logs/{shot}")
             if number < len(pending):
                 self._close_game("Closing the game for the next account...")
-        self.log("All accounts finished the current automations.", "OK")
+        self.account = ""
+        if skipped:
+            self.log(f"Finished. {len(skipped)} account(s) were skipped because of problems:", "WARN")
+            for name, reason, shot in skipped:
+                self.log(f"  {name}: {reason}" + (f" (screenshot: Logs/{shot})" if shot else ""), "WARN")
+        else:
+            self.log("All accounts finished the current automations.", "OK")
 
     def _close_game(self, message):
         """Closes the game. It is asked to close first, like the window's close button;

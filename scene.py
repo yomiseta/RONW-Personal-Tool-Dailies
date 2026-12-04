@@ -104,12 +104,13 @@ def world_visible(bot, hwnd):
     return bool(hits)
 
 
-def screen_state(bot, hwnd):
+def screen_state(bot, hwnd, assume_menu=False):
     """"world" when the game world is showing, "menu" when the Game Menu is open, otherwise None.
     The world is checked first because it costs no OCR. The Game Menu covers the inventory icon, so
-    the two can never be mistaken for each other."""
+    the two can never be mistaken for each other. With assume_menu, a screen that is not the world
+    counts as the menu without reading it: used right after the bot pressed Esc itself."""
     if world_visible(bot, hwnd):
         return "world"
-    if menu_visible(bot, hwnd):
+    if assume_menu or menu_visible(bot, hwnd):
         return "menu"
     return None

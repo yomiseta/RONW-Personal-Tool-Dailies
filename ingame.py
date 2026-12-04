@@ -9,8 +9,8 @@ import re
 from pathlib import Path
 
 import inputs
-import scene
 import vision
+import scene
 import winutil
 from errors import Halt
 
@@ -128,6 +128,24 @@ def click_word(bot, hwnd, rect, what):
     bot.log(f"{what}: clicked at x={x}, y={y}.")
 
 
+STRAY_X_AREA = (0.597, 0.186, 0.900, 0.503)   # where the X of a random pop-up sits
+_X_MARKS = {"x", "\u00d7", "\u2715", "\u2716", "\u2573"}   # X, x-sign and the cross symbols OCR may return
+
+
+def close_stray_popup(bot, hwnd):
+    """A random pop-up can cover the game and stop an activity. Looks for the text "X" of its close
+    button and clicks it. Returns True when an X was found and clicked."""
+    for mode in ("both", "white"):
+        words = read_words(bot, hwnd, STRAY_X_AREA, mode)
+        marks = [w for w in words if w.text.strip().lower() in _X_MARKS]
+        if marks:
+            mark = max(marks, key=lambda w: w.x)   # the X sits at the right end of the pop-up's title bar
+            click_word(bot, hwnd, (mark.x, mark.y, mark.x + mark.w, mark.y + mark.h), "Pop-up X")
+            bot.sleep(0.8)
+            return True
+    return False
+
+
 def press_go(bot, hwnd, point, area, word, what="Go", then=None):
     """Clicks Go, then watches whether it worked. The click worked when the window's title word is
     gone, or when the window that Go opens is showing (`then` = (area, word)). The old window can stay
@@ -239,35 +257,41 @@ def wait_ratio(bot, hwnd, area, what, accept=None, poll=POLL):
 
 # ----- back to the game world -----
 def ensure_world(bot, hwnd):
-    """Presses Esc until the game world is on screen. The screen is read before each press, so Esc is
-    never pressed once the world is showing.
-    The world is recognised by the HP colour, the SP colour and the inventory icon, the Game Menu by
-    "Settings" or "Casual". When the world's markers are hidden, Esc is the test: it closes whatever is
-    on top, and when nothing is left it opens the Game Menu. A menu that opened and closed means the
-    world is clear."""
-    menu_seen = False
-    for _ in range(MAX_ESC):
-        state = scene.screen_state(bot, hwnd)
-        if state == "world":
-            return
-        if state == "menu":
-            menu_seen = True
-            press_esc(bot, hwnd)       # the Game Menu is open: close it
-            bot.sleep(0.4)
-            continue
-        if menu_seen:
-            # The menu has just closed and nothing else is on screen, so the world is clear.
-            bot.log("The game world is clear (the Game Menu opened and closed again).")
+    """Kept so the activities can still call it, but it no longer looks at the screen. The Game Menu
+    check with Esc is only done once, after logging in (see character.py), to save time."""
+    return
+
+
+LEAVE_ESC_MAX = 3      # most Esc presses when closing windows
+def leave_windows(bot, hwnd):
+    """Closes the windows a step left open. The game world is checked before every press, so Esc
+    is never pressed in the plain game world and cannot open the Game Menu."""
+    bot.sleep(1.0)
+    for press in range(LEAVE_ESC_MAX):
+        if scene.world_visible(bot, hwnd):
             return
         press_esc(bot, hwnd)
         bot.sleep(0.6)
-    raise Halt("Stopped: the game world could not be reached with Esc.")
+    if not scene.world_visible(bot, hwnd):
+        bot.log("The game world is not showing after closing the windows.", "WARN")
 
 
-def leave_windows(bot, hwnd):
-    """Closes the open game windows with two Esc presses, then makes sure the world is showing."""
-    bot.sleep(1.0)
-    press_esc(bot, hwnd)
-    bot.sleep(0.5)
-    press_esc(bot, hwnd)
-    ensure_world(bot, hwnd)
+REVIVE_POINT = (0.786, 0.90)   # "Return to save point" button on the Death screen (estimate, verify live)
+REVIVE_TRIES = 3
+REVIVE_WAIT = 6                # seconds for the character to reappear after the click
+
+
+def revive_if_dead(bot, hwnd):
+    """If the Death screen is showing, returns the character to the save point.
+    Returns True when a revive was needed."""
+    if not scene.character_dead(bot, hwnd):
+        return False
+    bot.log("The character is dead. Returning to the save point.", "WARN")
+    for attempt in range(1, REVIVE_TRIES + 1):
+        click_fraction(bot, hwnd, REVIVE_POINT, "Return to save point", hold_ms=100)
+        bot.sleep(REVIVE_WAIT)
+        if not scene.character_dead(bot, hwnd):
+            bot.log("The character is alive again.", "OK")
+            return True
+        bot.log(f"The Death screen is still showing ({attempt}/{REVIVE_TRIES}).", "WARN")
+    raise Halt("Stopped: the character could not be revived from the Death screen.")

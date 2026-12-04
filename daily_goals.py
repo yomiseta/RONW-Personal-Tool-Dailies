@@ -36,6 +36,7 @@ class DailyState:
 
 class _InGameGoal(Goal):
     timeout = 900
+    in_game = True   # lets the bot look for a stray pop-up before it gives this goal up
     key = ""   # name used in progress.py
 
     def __init__(self, daily):
