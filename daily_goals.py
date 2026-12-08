@@ -168,5 +168,5 @@ ORDER = (
     ("quest_board", QuestBoardGoal, "Quest Board", None),
     ("guild", GuildGoal, "Guild Dailies", None),
     ("activity", ActivityGoal, "Activity reward", None),
-    ("monster", MonsterGoal, "Monster Extermination", "activity"),
+    ("monster", MonsterGoal, "Monster Extermination", None),
 )

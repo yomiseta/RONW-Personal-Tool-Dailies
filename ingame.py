@@ -146,6 +146,90 @@ def close_stray_popup(bot, hwnd):
     return False
 
 
+EVENT_TITLE_AREA = (0.04, 0.04, 0.20, 0.11)   # title "Event" of the Event window
+POPUP_X_POINT = (0.6875, 0.300)               # X of the full-screen story pop-ups (Express Delivery...)
+BACK_TO_EVENT_STEPS = 6                       # most actions while returning to the Event window
+RECOVER_AT = (3, 6, 9)                        # looks (of TRIES) after which a missing Event window is dealt with
+
+
+def _reopen_event_window(bot, hwnd):
+    """Called when the Event list has not shown. Clears whatever covers the game, then clicks the
+    Event icon again. Returns True when it clicked, False when the Event window is already open."""
+    if find_word(read_words(bot, hwnd, EVENT_TITLE_AREA), "event"):
+        return False   # the window is open and its list is only being read slowly
+    if not close_stray_popup(bot, hwnd) and not scene.world_visible(bot, hwnd):
+        # The X of these pop-ups is not read by OCR, so it is clicked at its fixed position.
+        click_fraction(bot, hwnd, POPUP_X_POINT, "Pop-up X (fixed position)")
+        bot.sleep(0.8)
+    bot.log("The Event window is not open. Clicking the Event icon again.", "WARN")
+    click_fraction(bot, hwnd, EVENT_ICON, "Event icon")
+    return True
+
+
+def event_open(bot, hwnd):
+    """True when the Event window is open: its title "Event" is read at the top left."""
+    return find_word(read_words(bot, hwnd, EVENT_TITLE_AREA), "event") is not None
+
+
+def open_event_window(bot, hwnd):
+    """Makes sure the Event window is open. The activities that start in the Event window leave it
+    open for the next one, so the Event icon is only clicked when the window is not showing (the
+    first activity of an account starts in the game world). Clicking the icon while the window is
+    open would close it. Returns True when the icon was clicked."""
+    if event_open(bot, hwnd):
+        bot.log("The Event window is already open.")
+        return False
+    click_fraction(bot, hwnd, EVENT_ICON, "Event icon")
+    return True
+
+
+def back_to_event(bot, hwnd, popup=None):
+    """Ends an activity on the Event window instead of the game world, so the next one can carry on
+    without opening it again. `popup` is (area, word) of the activity's info window, which is
+    closed with one Esc when it is showing. Every press is decided from the screen: the Event window
+    is the goal, the game world gets the Event icon, and anything else is closed with Esc. Esc is
+    never pressed in the plain game world, so it cannot open the Game Menu."""
+    bot.sleep(1.0)
+    for _ in range(BACK_TO_EVENT_STEPS):
+        if popup and find_word(read_words(bot, hwnd, popup[0]), popup[1]):
+            press_esc(bot, hwnd)
+            bot.sleep(0.6)
+            continue
+        if event_open(bot, hwnd):
+            return True
+        if scene.world_visible(bot, hwnd):
+            click_fraction(bot, hwnd, EVENT_ICON, "Event icon")
+            bot.sleep(1.0)
+            continue
+        if close_stray_popup(bot, hwnd):
+            continue
+        press_esc(bot, hwnd)
+        bot.sleep(0.6)
+    bot.log("The Event window is not showing after closing the activity window.", "WARN")
+    return False
+
+
+def open_event_item(bot, hwnd, area, target, text, confirm=0.3):
+    """Opens the Event window (the icon is only clicked when it is not open already) and waits for
+    `target` in the Event list, looking every half second. A pop-up can cover the game and swallow
+    the icon click, so at a few looks the Event window is checked and the icon clicked again when
+    it is not open. Stops the bot after TRIES looks."""
+    open_event_window(bot, hwnd)
+    begin(bot, hwnd, text)
+    for attempt in range(1, TRIES + 1):
+        rect = find_word(read_words(bot, hwnd, area), target)
+        if rect and confirm:
+            bot.sleep(confirm)
+            rect = find_word(read_words(bot, hwnd, area), target)
+        if rect:
+            return rect
+        if attempt < TRIES:
+            clear_loot(bot, hwnd)
+            if not (attempt in RECOVER_AT and _reopen_event_window(bot, hwnd)):
+                bot.sleep(POLL)
+    raise Halt(f"Stopped: the word '{target}' was not detected (Event list) after {TRIES} tries.")
+
+
 def press_go(bot, hwnd, point, area, word, what="Go", then=None):
     """Clicks Go, then watches whether it worked. The click worked when the window's title word is
     gone, or when the window that Go opens is showing (`then` = (area, word)). The old window can stay
@@ -270,6 +354,8 @@ def leave_windows(bot, hwnd):
     for press in range(LEAVE_ESC_MAX):
         if scene.world_visible(bot, hwnd):
             return
+        if close_stray_popup(bot, hwnd):
+            continue
         press_esc(bot, hwnd)
         bot.sleep(0.6)
     if not scene.world_visible(bot, hwnd):

@@ -13,6 +13,10 @@ CLAIM_POINT = (0.858, 0.827)       # the last (100) gift
 CLAIMED_ICON = steps.ASSETS / "activity_claimed.png"
 LOOKS = 3              # looks before a marker or the "100" counts as missing
 LOOT_WAIT = 1.0        # seconds for a reward pop-up to appear after the Congrats window closes
+# The bot cannot raise the Activity total by itself (events such as Cat Cargo are not automated). When it
+# is below 100 after the other activities, the account is counted as finished for today, so it is not
+# logged in again and again. Set to False to look at it on every run instead.
+DONE_WHEN_NOT_FULL = True
 
 
 def _claimed(bot, hwnd):
@@ -33,7 +37,7 @@ def run(bot, hwnd, daily):
     steps.need_assets(CLAIMED_ICON.name)
 
     ingame.begin(bot, hwnd, "Activity: opening the Event window.")
-    ingame.click_fraction(bot, hwnd, ingame.EVENT_ICON, "Event icon")
+    ingame.open_event_window(bot, hwnd)
     steps.wait_text(bot, hwnd, reward_retrieval.EVENT_TITLE_AREA, "event", "Event window")
 
     ingame.begin(bot, hwnd, "Activity: checking the Activity total.")
@@ -46,7 +50,9 @@ def run(bot, hwnd, daily):
             bot.sleep(ingame.POLL)
     if not full:
         bot.log("Activity: the total is not 100 yet, so the reward cannot be claimed.", "WARN")
-        ingame.leave_windows(bot, hwnd)
+        if DONE_WHEN_NOT_FULL:
+            daily.activity = 1
+            bot.log("Activity: counted as done for today. It is checked again after the next daily reset.", "WARN")
         return False
 
     claimed, score = _claimed(bot, hwnd)
@@ -65,7 +71,6 @@ def run(bot, hwnd, daily):
         ingame.begin(bot, hwnd, "Activity: checking that the reward is claimed.")
         steps.wait_icon(bot, hwnd, CLAIMED_AREA, CLAIMED_ICON, "claimed Activity reward")
 
-    ingame.leave_windows(bot, hwnd)
-    daily.activity = 1
+    daily.activity = 1     # the Event window stays open for Monster Extermination
     bot.log("Activity reward claimed.", "OK")
     return True

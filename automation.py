@@ -271,8 +271,10 @@ class Automation:
                 self.log(f"{acc.name} is skipped because of a problem: {err}", "ERROR")
                 if shot:
                     self.log(f"Screenshot of the problem saved: Logs/{shot}")
-            if number < len(pending):
-                self._close_game("Closing the game for the next account...")
+            # The game is closed after every account, the last one included, so nothing is left running.
+            last = number == len(pending)
+            self._close_game("All accounts are done. Closing the game..." if last
+                             else "Closing the game for the next account...")
         self.account = ""
         if skipped:
             self.log(f"Finished. {len(skipped)} account(s) were skipped because of problems:", "WARN")

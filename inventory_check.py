@@ -6,7 +6,7 @@ import steps
 
 # ----- areas, as fractions of the game window: (left, top, right, bottom) -----
 TITLE_AREA = (0.062, 0.057, 0.156, 0.094)        # "Inventory" title of the window
-CAPACITY_AREA = (0.607, 0.810, 0.701, 0.847)     # "7762/13360"
+CAPACITY_AREA = (0.600, 0.806, 0.703, 0.850)     # "7762/13360"
 MENU_AREA = (0.447, 0.544, 0.524, 0.766)         # the menu that opens from the clean-up button
 LIST_TITLE_AREA = (0.113, 0.241, 0.242, 0.293)   # "Recycle List" title
 PURPLE_AREA = (0.288, 0.710, 0.340, 0.735)       # "Purple Gear", which moves here once Blue is ticked
@@ -54,6 +54,25 @@ def _recycle(bot, hwnd):
     bot.log("Inventory: recycled.")
 
 
+def _read_capacity(bot, hwnd):
+    """Reads the weight, for example 11442/15260, every half second, up to 10 times. The text is
+    dark on a pale field, so the normal reading is tried first, then the other two. Returns
+    (used, total). Stops the bot when nothing readable ever shows."""
+    seen = ""
+    for attempt in range(1, ingame.TRIES + 1):
+        for mode in ("normal", "both", "white"):
+            text = " ".join(w.text for w in ingame.read_words(bot, hwnd, CAPACITY_AREA, mode))
+            found = ingame._parse_ratio(text)
+            if found:
+                return found
+            seen = text or seen
+        if attempt < ingame.TRIES:
+            ingame.clear_loot(bot, hwnd)
+            bot.sleep(ingame.POLL)
+    raise ingame.Halt(f"Stopped: the numbers (Inventory capacity) could not be read after "
+                      f"{ingame.TRIES} tries. Text read: '{seen[:60]}'")
+
+
 def run(bot, hwnd, daily):
     steps.need_assets(scene.BAG_ICON.name)
 
@@ -64,7 +83,11 @@ def run(bot, hwnd, daily):
 
     ingame.begin(bot, hwnd, "Inventory: checking the window.")
     steps.wait_text(bot, hwnd, TITLE_AREA, "inventory", "Inventory window")
-    used, total = ingame.wait_ratio(bot, hwnd, CAPACITY_AREA, "Inventory capacity")
+    used, total = _read_capacity(bot, hwnd)
+    if total < used:
+        # The + button hides the last digit of the total (15260 reads as 1526).
+        bot.log(f"Inventory: the total {total} looks cut off. Using {total * 10} as the lowest possible total.")
+        total *= 10
     free = total - used
     bot.log(f"Inventory capacity: {used}/{total}, {free} left.")
 

@@ -77,7 +77,7 @@ MARKERS = ("Defeat", "Eliminate", "Repel", "Chase away", "Capture Hydras", "Exor
 def _open_and_read(bot, hwnd):
     """Opens the Quest Board info window from the Event list and returns its attempts as (done, total)."""
     ingame.begin(bot, hwnd, "Quest Board: opening the Event window.")
-    ingame.click_fraction(bot, hwnd, ingame.EVENT_ICON, "Event icon")
+    ingame.open_event_window(bot, hwnd)
 
     ingame.begin(bot, hwnd, "Quest Board: looking for it in the Event list.")
     word = ingame.wait_word(bot, hwnd, EVENT_LIST_AREA, "board", "Event list", confirm=0.3)
@@ -91,7 +91,8 @@ def _open_and_read(bot, hwnd):
 
 
 def _finish(bot, hwnd, daily):
-    ingame.leave_windows(bot, hwnd)
+    # The info window is closed and the Event window is kept open for the next activity.
+    ingame.back_to_event(bot, hwnd, popup=(POPUP_AREA, "board"))
     daily.quest_board = 1
     bot.log("Quest Board done.", "OK")
 

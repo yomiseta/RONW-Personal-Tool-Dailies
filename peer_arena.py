@@ -39,14 +39,14 @@ def run(bot, hwnd, daily):
     ingame.require_assets()
 
     ingame.begin(bot, hwnd, "Peer Arena: opening the Event window.")
-    ingame.click_fraction(bot, hwnd, ingame.EVENT_ICON, "Event icon")
+    ingame.open_event_window(bot, hwnd)
 
     ingame.begin(bot, hwnd, "Peer Arena: looking for it in the Event list.")
     word = _scan_event_list(bot, hwnd)
     if word is None:
         # This account does not have Peer Arena yet. It is counted as done for today only, so it is
         # looked for again after the next daily reset, in case it has appeared by then.
-        ingame.leave_windows(bot, hwnd)
+        # The Event window stays open for the next activity.
         daily.peer_arena = 1
         bot.log("Peer Arena is not in the Event list of this account. Marked as done for today.", "WARN")
         return
@@ -82,6 +82,8 @@ def run(bot, hwnd, daily):
         attempts = left
         ingame.click_fraction(bot, hwnd, CONTINUE, "Continue")
 
-    ingame.leave_windows(bot, hwnd)
+    # The info window (Go) shows again behind the arena window, so it is closed too. The next
+    # activity starts in the Event window.
+    ingame.back_to_event(bot, hwnd, popup=(POPUP_AREA, "arena"))
     daily.peer_arena = 1
     bot.log("Peer Arena done.", "OK")

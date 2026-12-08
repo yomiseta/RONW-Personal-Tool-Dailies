@@ -30,6 +30,9 @@ ICON_AREA = (0.45, 0.04, 0.95, 0.17)     # top-right of the launcher, as fractio
 LAUNCH_AREA = (0.68, 0.82, 0.99, 0.96)   # where the Launch Game button sits
 STEP_TIMEOUT = 20          # seconds to wait for each login-window change
 POLL = 0.7                 # seconds between checks
+LOGIN_HOLD_MS = 100        # the game ignores a very short click on Log In, so the button is held down
+LOGIN_CLICK_WAIT = 8       # seconds to wait for the login window to close before Log In is clicked again
+LOGIN_CLICKS = 3           # Log In clicks in total before the login is reported as failed
 
 
 def _check_files():
@@ -142,6 +145,13 @@ def _fill_field(bot, hwnd, x, y, text):
     inputs.type_text(bot, text)
 
 
+def _click_login(bot, hwnd, point):
+    """Clicks the Log In button at its exact centre, holding the button down briefly."""
+    winutil.activate(hwnd)
+    bot.sleep(random.uniform(0.1, 0.2))
+    inputs.click_point(bot, hwnd, point[0], point[1], hold_ms=LOGIN_HOLD_MS)
+
+
 def _enter_credentials(bot, got, account, password):
     hwnd, rect, words = got
     pos = locate_fields(words, rect)
@@ -156,8 +166,8 @@ def _enter_credentials(bot, got, account, password):
     bot.sleep(random.uniform(0.25, 0.5))
     _fill_field(bot, hwnd, *pos["password"], password)
     bot.sleep(random.uniform(0.25, 0.5))
-    lx, ly = pos["login"]
-    inputs.click_point(bot, hwnd, lx + random.randint(-25, 25), ly + random.randint(-5, 5))
+    _click_login(bot, hwnd, pos["login"])
+    return hwnd, pos["login"]
 
 
 # ---------- individual steps ----------
@@ -232,8 +242,9 @@ def _wait_login_window(bot, switching):
     return None if result == "GAME" else result
 
 
-def _wait_login_closed(bot):
-    """After Log In: wait until the login window is gone and the Launch Game button is back."""
+def _wait_login_closed(bot, hwnd, login_point):
+    """After Log In: waits until the login window is gone and the Launch Game button is back.
+    When the window stays open the click probably did not register, so Log In is clicked again."""
     def check():
         got = _launcher_words(bot)
         if not got:
@@ -242,8 +253,14 @@ def _wait_login_closed(bot):
             return None
         return bool(vision.find_phrases(got[2], "launch game"))
 
-    if not bot.wait_until(check, STEP_TIMEOUT, POLL):
-        raise StepFailed("The login window did not close. The login may have failed.")
+    for click in range(1, LOGIN_CLICKS + 1):
+        wait = LOGIN_CLICK_WAIT if click < LOGIN_CLICKS else STEP_TIMEOUT
+        if bot.wait_until(check, wait, POLL):
+            return
+        if click < LOGIN_CLICKS:
+            bot.log(f"The login window is still open. Clicking Log In again ({click}/{LOGIN_CLICKS - 1}).", "WARN")
+            _click_login(bot, hwnd, login_point)
+    raise StepFailed("The login window did not close. The login may have failed.")
 
 
 def run(bot, account, password):
@@ -268,11 +285,11 @@ def run(bot, account, password):
                 "logged in; check account_icon.png.", "WARN")
     else:
         bot.log("Login window detected.")
-        _enter_credentials(bot, got, account, password)
+        login = _enter_credentials(bot, got, account, password)
         del password  # the secret is no longer needed once it has been typed
         if switching:
             bot.log("Account and password entered. Log In clicked. Waiting for the login window to close...")
-            _wait_login_closed(bot)
+            _wait_login_closed(bot, *login)
             bot.log("Login window closed. Clicking Launch Game...")
             bot.sleep(random.uniform(0.4, 0.8))
             click_launch_game(bot)
