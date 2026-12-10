@@ -1,6 +1,7 @@
 """Retrieve from Events: claims the daily Retrieve Rewards when the Event window shows they are waiting."""
 import ingame
 import steps
+from errors import Halt
 
 # ----- areas, as fractions of the game window: (left, top, right, bottom) -----
 EVENT_TITLE_AREA = (0.055, 0.045, 0.160, 0.105)    # "Event" title of the window
@@ -15,6 +16,9 @@ CONGRATS_CLOSE = (0.493, 0.889)    # empty space, closes the Congrats window
 
 BADGE_ICON = steps.ASSETS / "retrieve_badge.png"
 BADGE_LOOKS = 3        # looks for the badge before the rewards count as already retrieved
+EVENT_SETTLE = 1.0     # seconds for the Event window to finish sliding in: an icon clicked sooner is ignored
+RETRIEVE_CLICKS = 3    # clicks on the Retrieve icon before the bot stops
+RETRIEVE_LOOKS = 4     # looks after each click for the Retrieve window, half a second apart
 LOOT_WAIT = 1.0        # seconds for a reward pop-up to appear after the Congrats window closes
 
 
@@ -41,8 +45,22 @@ def run(bot, hwnd, daily):
 
     bot.log(f"Retrieve: rewards are waiting (marker score {score:.2f}).")
     ingame.begin(bot, hwnd, "Retrieve: opening the Retrieve window.")
-    ingame.click_fraction(bot, hwnd, RETRIEVE_POINT, "Retrieve")
-    steps.wait_text(bot, hwnd, RETRIEVE_AREA, "retrieve", "Retrieve window")
+    bot.sleep(EVENT_SETTLE)
+    for click in range(1, RETRIEVE_CLICKS + 1):
+        ingame.click_fraction(bot, hwnd, RETRIEVE_POINT, "Retrieve")
+        opened = False
+        for _ in range(RETRIEVE_LOOKS):
+            bot.sleep(ingame.POLL)
+            if steps.has_text(bot, hwnd, RETRIEVE_AREA, "retrieve"):
+                opened = True
+                break
+            ingame.clear_loot(bot, hwnd)
+        if opened:
+            break
+        if click < RETRIEVE_CLICKS:
+            bot.log(f"Retrieve: the Retrieve window did not open. Clicking again ({click}/{RETRIEVE_CLICKS - 1}).", "WARN")
+    else:
+        raise Halt(f"Stopped: the Retrieve window did not open after {RETRIEVE_CLICKS} clicks on its icon.")
 
     ingame.begin(bot, hwnd, "Retrieve: pressing Retrieve All.")
     ingame.click_fraction(bot, hwnd, RETRIEVE_ALL, "Retrieve All")

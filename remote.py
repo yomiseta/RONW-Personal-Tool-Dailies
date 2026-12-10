@@ -1,8 +1,9 @@
 """Remote control: a small web page that shows the console on a phone and works its buttons.
 
 The server runs in its own thread inside the program and uses only the standard library. The page
-shows the same log lines and ACTION text as the console and has START/STOP, PAUSE/UNPAUSE and a
-screenshot button. Commands are not carried out here: they are put on the console's queue and
+shows the same log lines and ACTION text as the console and has START/STOP, PAUSE/UNPAUSE, a
+screenshot button, a LOOTS button that shows the Congrats screenshots of the Loots folder, and an
+ACCOUNTS button to check or uncheck the accounts that are automated. Commands are not carried out here: they are put on the console's queue and
 carried out by the console itself, so the buttons on the PC and on the phone always agree.
 
 Safety:
@@ -10,7 +11,8 @@ Safety:
     start with a random password; edit the file to choose another one),
   * only devices of the home network, this PC and Tailscale are served; any other address is refused,
   * eight wrong passwords from one address lock that address out for five minutes,
-  * nothing but the log lines already shown in the console is sent, and passwords are never logged.
+  * nothing but the log lines already shown in the console, the screen picture and the Loots pictures
+    is sent, and passwords are never logged.
 It is switched on with REMOTE = on in config.ini (the program must be restarted after a change).
 """
 import hmac
@@ -25,10 +27,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import accounts
 import config
+import lootview
+import settings
 
 KEY_FILE = Path(__file__).parent / "remote_key.txt"
 COMMANDS = ("start", "stop", "pause", "resume")
+MAX_ACCOUNTS_BODY = 8192      # bytes of the request that checks or unchecks accounts
+_accounts_lock = threading.Lock()
 MAX_LINES_PER_REPLY = 400
 LOCKOUT_FAILS = 8
 LOCKOUT_SECONDS = 300
@@ -106,6 +113,37 @@ def _state(console, since):
             "last": rows[-1][0] if rows else since}
 
 
+def _accounts_state(console):
+    """The account names in file order with their checked state. Passwords are never sent."""
+    try:
+        names = [acc.name for acc in accounts.load_all()]
+    except accounts.AccountsError as err:
+        return {"error": str(err)}
+    unchecked = accounts.disabled_names(console.settings)
+    return {"accounts": [{"name": n, "enabled": n not in unchecked} for n in names],
+            "running": console.state != "IDLE"}
+
+
+def _set_accounts(console, names, enabled):
+    """Checks or unchecks accounts, like the checkboxes of the Accounts window (same saved choice).
+    Only names that exist in Accounts.ini are accepted. Returns how many were changed, or None when
+    Accounts.ini cannot be read. The running bot keeps its list: a change counts from the next START."""
+    with _accounts_lock:
+        try:
+            known = {acc.name for acc in accounts.load_all()}
+        except accounts.AccountsError:
+            return None
+        chosen = [n for n in names if n in known]
+        for name in chosen:
+            accounts.set_enabled(console.settings, name, enabled)
+        settings.save(console.settings)
+    if len(chosen) == 1:
+        console.log(f"Remote: account {chosen[0]} {'checked' if enabled else 'unchecked'}.")
+    elif chosen:
+        console.log(f"Remote: {len(chosen)} accounts {'checked' if enabled else 'unchecked'}.")
+    return len(chosen)
+
+
 def _grab_jpeg(console):
     """A picture of the area where the launcher and the game are placed, as JPEG bytes."""
     from PIL import ImageGrab
@@ -129,11 +167,11 @@ def make_handler(console, key):
         def _ip(self):
             return self.client_address[0]
 
-        def _send(self, code, body=b"", content_type="text/plain; charset=utf-8"):
+        def _send(self, code, body=b"", content_type="text/plain; charset=utf-8", cache="no-store"):
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(body)
 
@@ -170,12 +208,30 @@ def make_handler(console, key):
                 except Exception:
                     return self._json(503, {"error": "The screenshot could not be taken."})
                 return self._send(200, data, "image/jpeg")
+            if url.path == "/api/accounts":
+                if not self._authorised():
+                    return
+                return self._json(200, _accounts_state(console))
+            if url.path == "/api/loots":
+                if not self._authorised():
+                    return
+                return self._json(200, {"shots": lootview.list_shots()})
+            if url.path in ("/api/loot/thumb", "/api/loot/img"):
+                if not self._authorised():
+                    return
+                thumb = url.path.endswith("thumb")
+                data = lootview.read_picture(parse_qs(url.query).get("name", [""])[0], thumb)
+                if data is None:
+                    return self._json(404, {"error": "Not found."})
+                # A screenshot never changes once it is saved, so the phone may keep it.
+                return self._send(200, data, "image/jpeg" if thumb else "image/png", "private, max-age=86400")
             self._send(404, b"Not found")
 
         def do_POST(self):
             if not _allowed(self._ip()):
                 return self._send(403, b"Forbidden")
-            if urlparse(self.path).path != "/api/cmd":
+            path = urlparse(self.path).path
+            if path not in ("/api/cmd", "/api/accounts"):
                 return self._send(404, b"Not found")
             if not self._authorised():
                 return
@@ -183,8 +239,21 @@ def make_handler(console, key):
                 length = int(self.headers.get("Content-Length", "0") or 0)
             except ValueError:
                 length = 0
-            if length > 1024:
+            if length > (MAX_ACCOUNTS_BODY if path == "/api/accounts" else 1024):
                 return self._send(413, b"Too large")
+            if path == "/api/accounts":
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                    names, enabled = body.get("names"), body.get("enabled")
+                except (ValueError, AttributeError):
+                    names = enabled = None
+                if (not isinstance(names, list) or not all(isinstance(n, str) for n in names)
+                        or not isinstance(enabled, bool)):
+                    return self._json(400, {"error": "Names and enabled are needed."})
+                changed = _set_accounts(console, names, enabled)
+                if changed is None:
+                    return self._json(503, {"error": "Accounts.ini could not be read."})
+                return self._json(200, {"ok": True, "changed": changed})
             try:
                 command = json.loads(self.rfile.read(length) or b"{}").get("command")
             except (ValueError, AttributeError):
@@ -267,11 +336,12 @@ h1{margin:0;font-size:18px;letter-spacing:.06em;color:var(--cyan)}
 .row{overflow-wrap:anywhere}
 .t{color:var(--muted)}
 .l-OK{color:var(--green)}.l-WARN{color:var(--yellow)}.l-ERROR{color:var(--red)}
-#bar{display:flex;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom))}
+#bar{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom))}
+#main,#pause{grid-column:span 3}#shot,#loot,#accts{grid-column:span 2}
 button{flex:1;min-height:48px;border:1.5px solid currentColor;border-radius:10px;background:var(--bg);
        font:600 15px system-ui,sans-serif;letter-spacing:.04em;cursor:pointer}
 button:disabled{opacity:.35}
-#main{color:var(--green)}#main.stop{color:var(--red)}#pause{color:var(--yellow)}#shot{color:var(--cyan)}
+#accts{color:var(--green)}#main{color:var(--green)}#main.stop{color:var(--red)}#pause{color:var(--yellow)}#shot{color:var(--cyan)}#loot{color:var(--magenta)}
 #note{display:none;margin:0 16px 8px;color:var(--red);font-size:13px}
 .layer{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;
        gap:14px;padding:16px;background:rgba(5,8,15,.985)}
@@ -281,6 +351,33 @@ button:disabled{opacity:.35}
 .layer .msg{color:var(--red);min-height:1.2em;font-size:14px}
 #pic{max-width:100%;max-height:70vh;border:1px solid var(--cyan);border-radius:8px}
 .layer .buttons{display:flex;gap:10px;width:100%;max-width:320px}
+.full{justify-content:flex-start;align-items:stretch;gap:8px;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom))}
+.full{background:var(--bg)}
+.full header{padding:0}
+#days{display:flex;gap:6px;overflow-x:auto;flex:none;padding-bottom:2px}
+.day{flex:none;min-height:0;padding:5px 12px;border-radius:999px;border:1px solid var(--line);color:var(--muted);font-size:13px}
+.day.on{border-color:var(--cyan);color:var(--cyan)}
+#find{flex:none;width:100%;max-width:none;padding:10px;border-radius:10px;border:1.5px solid var(--line);background:var(--panel);color:var(--text);font-size:16px}
+#grid{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));grid-auto-rows:max-content;gap:8px;align-content:start}
+.card{border:1px solid var(--line);border-radius:8px;background:var(--panel);overflow:hidden;cursor:pointer}
+.card .thumb{position:relative;width:100%;padding-top:71.7%;background:var(--line)}
+.card .thumb img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain}
+.card .label{display:flex;justify-content:space-between;gap:6px;padding:6px 8px;font-size:12px;overflow-wrap:anywhere}
+.card small{color:var(--muted);flex:none}
+#viewBox{flex:1;min-height:0;display:flex;overflow:auto;border:1px solid var(--cyan);border-radius:8px;background:#000;touch-action:pan-x pan-y pinch-zoom}
+#viewPic{display:block;margin:auto;max-width:100%;max-height:100%;object-fit:contain}
+#viewPic.zoom{width:250%;max-width:none;max-height:none}
+#acctList{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:6px}
+.acct{flex:none;display:flex;align-items:center;gap:12px;min-height:48px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer}
+.acct .box{flex:none;width:24px;height:24px;border:2px solid var(--muted);border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:1;color:var(--bg)}
+.acct.on{border-color:var(--green)}
+.acct.on .box{background:var(--green);border-color:var(--green)}
+.acct .n{flex:none;width:28px;text-align:right;color:var(--muted);font-size:12px}
+.acct .name{overflow-wrap:anywhere}
+.acct.off .name{color:var(--muted)}
+#acctNote{flex:none;color:var(--muted);font-size:13px;min-height:1.2em}
+#viewInfo{flex:none;text-align:center;font-size:13px;color:var(--muted)}
+.bar2{display:flex;gap:10px;flex:none}
 </style>
 </head>
 <body>
@@ -292,6 +389,8 @@ button:disabled{opacity:.35}
   <button id="main" disabled>START</button>
   <button id="pause" disabled>PAUSE</button>
   <button id="shot">SCREEN</button>
+  <button id="loot">LOOTS</button>
+  <button id="accts">ACCOUNTS</button>
 </div>
 
 <div id="login" class="layer">
@@ -310,6 +409,42 @@ button:disabled{opacity:.35}
   </div>
 </div>
 
+<div id="loots" class="layer full">
+  <header><h1>LOOTS</h1><span class="chip IDLE" id="lootCount">0</span></header>
+  <div id="days"></div>
+  <input id="find" placeholder="Filter by account" autocomplete="off">
+  <div class="msg" id="lootMsg"></div>
+  <div id="grid"></div>
+  <div class="bar2">
+    <button id="lootAgain" style="color:var(--cyan)">REFRESH</button>
+    <button id="lootClose" style="color:var(--muted)">CLOSE</button>
+  </div>
+</div>
+
+<div id="accounts" class="layer full">
+  <header><h1>ACCOUNTS</h1><span class="chip IDLE" id="acctCount">0</span></header>
+  <div id="acctNote"></div>
+  <div class="bar2">
+    <button id="acctAll" style="color:var(--green)">CHECK ALL</button>
+    <button id="acctNone" style="color:var(--yellow)">UNCHECK ALL</button>
+  </div>
+  <div id="acctList"></div>
+  <div class="bar2">
+    <button id="acctClose" style="color:var(--muted)">CLOSE</button>
+  </div>
+</div>
+
+<div id="viewer" class="layer full">
+  <div id="viewInfo"></div>
+  <div id="viewBox"><img id="viewPic" alt="Loot screenshot"></div>
+  <div class="msg" id="viewMsg"></div>
+  <div class="bar2">
+    <button id="prev" style="color:var(--cyan)">PREV</button>
+    <button id="next" style="color:var(--cyan)">NEXT</button>
+    <button id="viewClose" style="color:var(--muted)">BACK</button>
+  </div>
+</div>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -320,7 +455,7 @@ let since = 0, boot = null, current = {state: "IDLE", stopping: false}, timer = 
 function api(path, options) {
   options = options || {};
   options.headers = Object.assign({}, options.headers, {"X-Key": key});
-  options.cache = "no-store";
+  options.cache = options.cache || "no-store";
   return fetch(path, options);
 }
 
@@ -421,6 +556,191 @@ async function showShot() {
 $("shot").onclick = showShot;
 $("again").onclick = showShot;
 $("close").onclick = () => $("shots").classList.remove("on");
+
+// ----- Loots: the Congrats screenshots, newest first -----
+let shots = [], lootDay = "", lootUrls = [], shown = [], viewIndex = 0, viewUrl = "", lazy = null;
+
+async function pictureUrl(kind, name) {
+  const r = await api("/api/loot/" + kind + "?name=" + encodeURIComponent(name), {cache: "default"});
+  if (!r.ok) throw new Error(r.status);
+  return URL.createObjectURL(await r.blob());
+}
+
+function clearGrid() {
+  if (lazy) lazy.disconnect();
+  lootUrls.forEach(u => URL.revokeObjectURL(u));
+  lootUrls = [];
+  $("grid").textContent = "";
+}
+
+function renderLoots() {
+  const days = [...new Set(shots.map(s => s.date))];
+  if (!days.includes(lootDay)) lootDay = days[0] || "";
+  $("days").textContent = "";
+  for (const d of days) {
+    const b = document.createElement("button");
+    b.className = "day" + (d === lootDay ? " on" : "");
+    b.textContent = d.replace(/_/g, "-");
+    b.onclick = () => { lootDay = d; renderLoots(); };
+    $("days").appendChild(b);
+  }
+  const q = $("find").value.trim().toLowerCase();
+  shown = shots.filter(s => s.date === lootDay && s.account.toLowerCase().includes(q));
+  $("lootCount").textContent = shown.length;
+  $("lootMsg").textContent = shots.length ? "" : "No Congrats screenshots yet.";
+  clearGrid();
+  lazy = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      lazy.unobserve(e.target);
+      const img = e.target;
+      pictureUrl("thumb", img.dataset.name).then(u => { lootUrls.push(u); img.src = u; }).catch(() => {});
+    }
+  }, {root: $("grid"), rootMargin: "200px"});
+  shown.forEach((s, i) => {
+    const card = document.createElement("div");
+    card.className = "card";
+    const thumb = document.createElement("div");
+    thumb.className = "thumb";
+    const img = document.createElement("img");
+    img.dataset.name = s.name;
+    img.alt = s.account;
+    thumb.appendChild(img);
+    const label = document.createElement("div");
+    label.className = "label";
+    const who = document.createElement("span");
+    who.textContent = s.account + (s.extra ? " #" + s.extra : "");
+    const when = document.createElement("small");
+    when.textContent = s.time;
+    label.appendChild(who);
+    label.appendChild(when);
+    card.appendChild(thumb);
+    card.appendChild(label);
+    card.onclick = () => openViewer(i);
+    $("grid").appendChild(card);
+    lazy.observe(img);
+  });
+}
+
+async function loadLoots() {
+  $("lootMsg").textContent = "Loading...";
+  try {
+    const r = await api("/api/loots");
+    if (!r.ok) throw new Error(r.status);
+    shots = (await r.json()).shots;
+    renderLoots();
+  } catch (e) {
+    $("lootMsg").textContent = "The list could not be loaded.";
+  }
+}
+
+async function openViewer(i) {
+  if (i < 0 || i >= shown.length) return;
+  viewIndex = i;
+  const s = shown[i];
+  $("viewer").classList.add("on");
+  $("viewInfo").textContent = s.account + (s.extra ? " #" + s.extra : "") + "  " + s.date.replace(/_/g, "-") +
+                              " " + s.time + "  (" + (i + 1) + "/" + shown.length + ")";
+  $("viewMsg").textContent = "Loading...";
+  $("viewPic").classList.remove("zoom");
+  try {
+    const u = await pictureUrl("img", s.name);
+    if (viewIndex !== i) { URL.revokeObjectURL(u); return; }   // another picture was chosen meanwhile
+    if (viewUrl) URL.revokeObjectURL(viewUrl);
+    viewUrl = u;
+    $("viewPic").src = u;
+    $("viewMsg").textContent = "";
+  } catch (e) {
+    $("viewMsg").textContent = "The picture could not be loaded.";
+  }
+}
+
+$("loot").onclick = () => { $("loots").classList.add("on"); loadLoots(); };
+$("lootAgain").onclick = loadLoots;
+$("lootClose").onclick = () => { $("loots").classList.remove("on"); clearGrid(); };
+$("find").addEventListener("input", renderLoots);
+$("prev").onclick = () => openViewer(viewIndex - 1);
+$("next").onclick = () => openViewer(viewIndex + 1);
+$("viewPic").onclick = () => $("viewPic").classList.toggle("zoom");
+$("viewClose").onclick = () => $("viewer").classList.remove("on");
+
+// Swipe left for the next picture, right for the previous one. While the picture is zoomed a drag
+// moves the picture instead, and two fingers are the browser's own pinch zoom.
+let swipe = null;
+$("viewBox").addEventListener("touchstart", e => {
+  swipe = e.touches.length === 1 ? {x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now()} : null;
+}, {passive: true});
+$("viewBox").addEventListener("touchend", e => {
+  const start = swipe;
+  swipe = null;
+  if (!start || $("viewPic").classList.contains("zoom")) return;
+  const t = e.changedTouches[0];
+  const dx = t.clientX - start.x, dy = t.clientY - start.y;
+  if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5 && Date.now() - start.t < 900) {
+    openViewer(viewIndex + (dx < 0 ? 1 : -1));
+  }
+}, {passive: true});
+
+// ----- Accounts: check or uncheck the accounts the bot works through -----
+let acctList = [];
+
+function renderAccounts() {
+  const list = $("acctList");
+  list.textContent = "";
+  acctList.forEach((a, i) => {
+    const row = document.createElement("div");
+    row.className = "acct " + (a.enabled ? "on" : "off");
+    const n = document.createElement("span");
+    n.className = "n";
+    n.textContent = (i + 1) + ".";
+    const box = document.createElement("span");
+    box.className = "box";
+    box.textContent = a.enabled ? "\u2713" : "";
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = a.name;
+    row.appendChild(n);
+    row.appendChild(box);
+    row.appendChild(name);
+    row.onclick = () => setAccounts([a.name], !a.enabled);
+    list.appendChild(row);
+  });
+  $("acctCount").textContent = acctList.filter(a => a.enabled).length + "/" + acctList.length;
+}
+
+async function loadAccounts() {
+  $("acctNote").textContent = "Loading...";
+  try {
+    const r = await api("/api/accounts");
+    const data = await r.json();
+    if (!r.ok || data.error) throw new Error(data.error || r.status);
+    acctList = data.accounts;
+    renderAccounts();
+    $("acctNote").textContent = data.running
+      ? "The bot is running. A change counts from the next START." : "";
+  } catch (e) {
+    $("acctNote").textContent = "The accounts could not be loaded.";
+  }
+}
+
+async function setAccounts(names, enabled) {
+  const before = acctList.map(a => a.enabled);
+  acctList.forEach(a => { if (names.includes(a.name)) a.enabled = enabled; });   // shown at once
+  renderAccounts();
+  try {
+    const r = await api("/api/accounts", {method: "POST", body: JSON.stringify({names, enabled})});
+    if (!r.ok) throw new Error(r.status);
+  } catch (e) {
+    acctList.forEach((a, i) => { a.enabled = before[i]; });
+    renderAccounts();
+    $("acctNote").textContent = "The change was not saved.";
+  }
+}
+
+$("accts").onclick = () => { $("accounts").classList.add("on"); loadAccounts(); };
+$("acctClose").onclick = () => $("accounts").classList.remove("on");
+$("acctAll").onclick = () => setAccounts(acctList.map(a => a.name), true);
+$("acctNone").onclick = () => { if (confirm("Uncheck every account?")) setAccounts(acctList.map(a => a.name), false); };
 
 function login() {
   key = $("pw").value;

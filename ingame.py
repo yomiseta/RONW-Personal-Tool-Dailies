@@ -32,6 +32,7 @@ GO_TRIES = 5                               # Go clicks before the bot stops
 GO_HOLD_MS = 100                           # how long the mouse button is held down on Go
 GO_LOOKS = 3                               # looks after each click for the window to change
 GO_POLL = 0.5                              # seconds between those looks
+GO_SETTLE = 0.5                            # seconds after a Go click before anything is looked at (the window fades out)
 
 _RATIO = re.compile(r"(\d+)\s*/\s*(\d+)")
 # OCR sometimes reads digits as look-alike letters, for example 0/1 as O/l.
@@ -149,6 +150,9 @@ def close_stray_popup(bot, hwnd):
 EVENT_TITLE_AREA = (0.04, 0.04, 0.20, 0.11)   # title "Event" of the Event window
 POPUP_X_POINT = (0.6875, 0.300)               # X of the full-screen story pop-ups (Express Delivery...)
 BACK_TO_EVENT_STEPS = 6                       # most actions while returning to the Event window
+INFO_GO_AREA = (0.400, 0.710, 0.600, 0.780)   # the Go button of an activity's info window
+EVENT_LIST_SETTLE = 2.0                       # seconds the Event list gets after the icon was clicked: finished activities move down when it loads
+STABLE_PX = 8                                 # pixels an Event list entry may move between two looks and still count as standing still
 RECOVER_AT = (3, 6, 9)                        # looks (of TRIES) after which a missing Event window is dealt with
 
 
@@ -209,23 +213,45 @@ def back_to_event(bot, hwnd, popup=None):
     return False
 
 
+def info_popup_open(bot, hwnd):
+    """True when an activity's info window (the one with a Go button) is open. Its Go button sits
+    where the Event window has nothing, so the word "Go" there means a pop-up covers the list."""
+    return find_word(read_words(bot, hwnd, INFO_GO_AREA), "go") is not None
+
+
+def _moved(first, second):
+    """True when two rectangles (left, top, right, bottom) are not at the same place."""
+    return any(abs(a - b) > STABLE_PX for a, b in zip(first, second))
+
+
 def open_event_item(bot, hwnd, area, target, text, confirm=0.3):
     """Opens the Event window (the icon is only clicked when it is not open already) and waits for
     `target` in the Event list, looking every half second. A pop-up can cover the game and swallow
     the icon click, so at a few looks the Event window is checked and the icon clicked again when
     it is not open. Stops the bot after TRIES looks."""
-    open_event_window(bot, hwnd)
+    just_opened = open_event_window(bot, hwnd)
     begin(bot, hwnd, text)
+    if just_opened:
+        # The list is re-sorted a moment after the window opens (finished activities move to the
+        # bottom). A click made before that lands on whatever moved into the place.
+        bot.sleep(EVENT_LIST_SETTLE)
     for attempt in range(1, TRIES + 1):
         rect = find_word(read_words(bot, hwnd, area), target)
         if rect and confirm:
-            bot.sleep(confirm)
-            rect = find_word(read_words(bot, hwnd, area), target)
+            # Look again: the entry must be standing still, or the list is still moving.
+            bot.sleep(max(confirm, 0.5))
+            again = find_word(read_words(bot, hwnd, area), target)
+            rect = again if again is not None and not _moved(rect, again) else None
         if rect:
             return rect
         if attempt < TRIES:
             clear_loot(bot, hwnd)
-            if attempt >= 2 and scene.world_visible(bot, hwnd):
+            if attempt >= 2 and info_popup_open(bot, hwnd):
+                # An info window of another activity is open over the list (a click went astray).
+                bot.log("An info window is covering the Event list. Closing it.", "WARN")
+                press_esc(bot, hwnd)
+                bot.sleep(0.8)
+            elif attempt >= 2 and scene.world_visible(bot, hwnd):
                 # The game world is still on screen, so the Event window is not open: the icon click
                 # was lost (for example after an ad window was closed). The icon is clicked again.
                 bot.log("The game world is still showing, so the Event window did not open. "
@@ -248,11 +274,16 @@ def press_go(bot, hwnd, point, area, word, what="Go", then=None, stuck=None, stu
     False the bot stops, because the window it was working with has been closed by the rescue."""
     for attempt in range(1, GO_TRIES + 1):
         click_fraction(bot, hwnd, point, what, hold_ms=GO_HOLD_MS)
+        # The window takes a moment to fade out. The fast text reading would still catch it and
+        # take the click for a failed one, so nothing is looked at for GO_SETTLE seconds.
+        bot.sleep(GO_SETTLE)
         for _ in range(GO_LOOKS):
             bot.sleep(GO_POLL)
             if then and find_word(read_words(bot, hwnd, then[0]), then[1]) is not None:
+                bot.sleep(GO_SETTLE)
                 return False
             if find_word(read_words(bot, hwnd, area), word) is None:
+                bot.sleep(GO_SETTLE)   # the next step starts after the window is fully gone
                 return False
         if stuck and attempt == stuck_after:
             bot.log(f"{what}: {attempt} clicks had no effect. Trying another way.", "WARN")

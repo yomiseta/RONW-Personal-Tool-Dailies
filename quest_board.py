@@ -13,7 +13,8 @@ from errors import Halt
 
 # ----- areas, as fractions of the game window: (left, top, right, bottom) -----
 EVENT_LIST_AREA = (0.048, 0.281, 0.652, 0.765)   # the list of daily events
-POPUP_AREA = (0.388, 0.206, 0.588, 0.315)        # title of the Quest Board info window
+POPUP_AREA = (0.438, 0.240, 0.501, 0.271)        # the word "Quest" of the info window's title. The area is kept
+POPUP_WORD = "quest"                             # small on purpose: the board's own big title would match a wider one
 ATTEMPT_AREA = (0.181, 0.311, 0.344, 0.368)      # "Attempts:0/1" in the info window
 MAIN_AREA = (0.416, 0.757, 0.592, 0.835)         # the "Start Commission" button of the board
 REFRESH_AREA = (0.659, 0.287, 0.797, 0.326)      # "attempts: 5", or "cost:" when none are left
@@ -85,7 +86,7 @@ def _open_and_read(bot, hwnd):
     ingame.click_word(bot, hwnd, word, "Quest Board")
 
     ingame.begin(bot, hwnd, "Quest Board: checking the info window.")
-    ingame.wait_word(bot, hwnd, POPUP_AREA, "board", "Quest Board info window")
+    ingame.wait_word(bot, hwnd, POPUP_AREA, POPUP_WORD, "Quest Board info window")
     done, total = ingame.wait_ratio(bot, hwnd, ATTEMPT_AREA, "Quest Board attempts")
     bot.log(f"Quest Board attempts: {done}/{total}.")
     return done, total
@@ -93,7 +94,7 @@ def _open_and_read(bot, hwnd):
 
 def _finish(bot, hwnd, daily):
     # The info window is closed and the Event window is kept open for the next activity.
-    ingame.back_to_event(bot, hwnd, popup=(POPUP_AREA, "board"))
+    ingame.back_to_event(bot, hwnd, popup=(POPUP_AREA, POPUP_WORD))
     daily.quest_board = 1
     bot.log("Quest Board done.", "OK")
 
@@ -166,15 +167,20 @@ def _next_target(levels):
     return None
 
 
+_last_refresh_text = [""]   # what the last look at the refresh label read, for the error message
+
+
 def _peek_refresh(bot, hwnd):
     """One look at the refresh label. Returns the free attempts left, 0 when it shows the cost
     instead, or None when it could not be read."""
     words = ingame.read_words(bot, hwnd, REFRESH_AREA)
     text = vision.norm(" ".join(w.text for w in words))
+    _last_refresh_text[0] = text
     found = re.search(r"attempts(\d+)", text)
     if found:
         return int(found.group(1))
-    if "cost" in text and "attempts" not in text:
+    # "cost" is also accepted when OCR drops or changes its last letters (kcos, cos1, c0st...)
+    if re.search(r"c[o0e]s", text) and "attempts" not in text:
         return 0
     return None
 
@@ -188,7 +194,8 @@ def _read_refresh(bot, hwnd):
         if attempt < ingame.TRIES:
             ingame.clear_loot(bot, hwnd)
             bot.sleep(ingame.POLL)
-    raise Halt(f"Stopped: the refresh attempts ('attempts:' or 'cost:') could not be read after {ingame.TRIES} tries.")
+    raise Halt(f"Stopped: the refresh attempts ('attempts:' or 'cost:') could not be read after {ingame.TRIES} tries. "
+               f"Text read: '{_last_refresh_text[0][:60]}'")
 
 
 def _wait_refresh_used(bot, hwnd, before):
@@ -381,7 +388,9 @@ def _resume_started(bot, hwnd):
     bot.sleep(1.0)
     for look in range(1, ingame.TRIES + 1):
         words = ingame.read_words(bot, hwnd, MISSION_AREA)
-        if ingame.find_word(words, "mission"):
+        # The sliding text is read glued to its neighbours (for example ")mmissionlEliT"), so the
+        # word is looked for inside the text of the whole area, not as a word of its own.
+        if "mission" in vision.norm(" ".join(w.text for w in words)):
             bot.log("Quest Board: the commission has already started. Pressing Go in the Quests window.", "OK")
             ingame.wait_word(bot, hwnd, GO_AREA, "go", "Go button of the Daily quest")
             ingame.press_go(bot, hwnd, QUEST_GO, GO_AREA, "go", "Go (Quests window)")
@@ -536,7 +545,8 @@ def run(bot, hwnd, daily):
             return
 
         ingame.begin(bot, hwnd, "Quest Board: pressing Go.")
-        resumed = ingame.press_go(bot, hwnd, GO, POPUP_AREA, "board", "Go", stuck=_resume_started)
+        resumed = ingame.press_go(bot, hwnd, GO, POPUP_AREA, POPUP_WORD, "Go",
+                                   stuck=lambda: _resume_started(bot, hwnd))
         if resumed:
             # The commission was already running: no board to open, refresh or start.
             bot.log("Quest Board: the running commission was resumed.", "OK")

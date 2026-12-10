@@ -9,7 +9,6 @@ from tkinter import filedialog
 import accounts_window
 import actions
 import config_window
-import lootview
 import picker
 import remote
 import screen
@@ -64,7 +63,6 @@ class Console:
             self.root, self.settings, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
         self.config_window = config_window.ConfigWindow(
             self.root, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
-        self.loot_view = lootview.LootServer(self.log)   # the Loots page for the phone, started by LOOT VIEW
         self.remote = remote.start_if_enabled(self)    # the phone page, only when REMOTE = on in config.ini
 
     # ---------- layout ----------
@@ -87,13 +85,11 @@ class Console:
         self.btn_quit = GameButton(self.canvas, "QUIT", self.on_quit, theme.RED)
         self.btn_accounts = GameButton(self.canvas, "ACCOUNTS", self.on_accounts, theme.CYAN)
         self.btn_config = GameButton(self.canvas, "CONFIG", self.on_config, theme.TEXT)
-        self.btn_loots = GameButton(self.canvas, "LOOT VIEW", self.on_loot_view, theme.GREEN)
         self.btn_skin = GameButton(self.canvas, "CHANGE SKIN", self.on_change_skin, theme.MAGENTA)
         for i, btn in enumerate((self.btn_start, self.btn_pause, self.btn_quit)):
             self.canvas.create_window(x, 100 + i * 56, window=btn, anchor="nw", width=bw, height=bh)
         self.canvas.create_window(x, 100 + 3 * 56, window=self.btn_accounts, anchor="nw", width=bw, height=bh)
         self.canvas.create_window(x, 100 + 4 * 56, window=self.btn_config, anchor="nw", width=bw, height=bh)
-        self.canvas.create_window(x, 100 + 5 * 56, window=self.btn_loots, anchor="nw", width=bw, height=bh)
         self.canvas.create_window(x, self.top_h - 56, window=self.btn_skin, anchor="nw", width=bw, height=36)
 
     def _build_log(self):
@@ -261,22 +257,6 @@ class Console:
         self.config_window.open()
 
 
-    def on_loot_view(self):
-        """Starts or stops the page that shows the Congrats screenshots on a phone. The address is
-        written to the log and copied to the clipboard."""
-        if self.loot_view.running:
-            self.loot_view.stop()
-            self.btn_loots.set_text("LOOT VIEW")
-            return
-        if self.loot_view.start():
-            self.btn_loots.set_text("LOOT VIEW: ON")
-            try:
-                self.root.clipboard_clear()
-                self.root.clipboard_append(self.loot_view.url)
-                self.log("The address was copied to the clipboard.", "INFO")
-            except tk.TclError:
-                pass
-
     def on_pause(self):
         if self.stopping or self.automation is None:
             return
@@ -293,7 +273,6 @@ class Console:
     def on_quit(self):
         if self.automation:
             self.automation.stop()
-        self.loot_view.stop()
         self.root.destroy()
 
     def on_change_skin(self):

@@ -12,6 +12,7 @@ SWEEP = (0.695, 0.737)
 CONTINUE = (0.753, 0.726)
 EXIT = (0.494, 0.724)
 MAX_ROUNDS = 10
+SWEEP_WAIT = 3.0     # seconds the sweep gets to run before the result screen is read
 RESULT_POLL = 0.25   # seconds between looks at the result screen after a sweep
 EVENT_SCANS = 3    # scans of the open Event list for Peer Arena before it counts as not available
 LIST_SETTLE = 1.0  # seconds for the Event list to fill after the window opens
@@ -69,6 +70,7 @@ def run(bot, hwnd, daily):
 
         # Nothing can pop up between the last look and this click, so it follows straight away.
         ingame.click_fraction(bot, hwnd, SWEEP, "Sweep")
+        bot.sleep(SWEEP_WAIT)
 
         # The result screen shows the attempts left. One must have been used.
         left, _ = ingame.wait_ratio(bot, hwnd, REMAINING_AREA, "Peer Arena attempts remaining",

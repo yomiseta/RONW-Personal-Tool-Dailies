@@ -81,9 +81,15 @@ def _open_and_read(bot, hwnd):
             ingame.begin(bot, hwnd, f"Guild Dailies: the info window did not open. Trying again ({attempt}/{OPEN_ATTEMPTS}).")
         _close_shop(bot, hwnd)
 
-        # On a retry the Event list may still be open. The icon would close it, so look first.
+        # On a retry the Event list may still be open. The icon would close it, so look first. A
+        # wrong activity's info window can be open over it (the list moved before the click): it is
+        # closed, so the list can be read.
         word = None
         if attempt > 1:
+            if ingame.info_popup_open(bot, hwnd):
+                bot.log("Another info window is open. Closing it.", "WARN")
+                ingame.press_esc(bot, hwnd)
+                bot.sleep(0.8)
             word = ingame.find_word(ingame.read_words(bot, hwnd, EVENT_LIST_AREA), "guild")
         if word is None:
             word = ingame.open_event_item(bot, hwnd, EVENT_LIST_AREA, "guild",

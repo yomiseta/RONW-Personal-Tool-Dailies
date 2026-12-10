@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import fastocr
 import fastvision
 from errors import Stopped, StepFailed
 
@@ -18,7 +19,10 @@ SCRIPT_TIMEOUT = 20  # seconds
 #   "compare" - runs both, uses the PowerShell answer and logs when the fast one disagrees, plus its
 #               speed. Use it for a first run, to see that the fast search finds what the script finds.
 #   "fast"    - the Python search only (about 5-20 ms). Falls back to the script when it is not available.
-FAST_IMAGE = "compare"
+FAST_IMAGE = "fast"
+FAST_OCR = "fast"           # text reading: "fast" = Windows OCR inside Python (fastocr.py), "off" = the PowerShell script
+OCR_REPORT_EVERY = 50       # lookups between two speed reports of the fast text reading
+OCR_MAX_FAILS = 5           # failures in a row after which the fast text reading is switched off
 COMPARE_REPORT_EVERY = 25   # lookups between two speed reports in "compare" mode
 POSITION_TOLERANCE = 3      # pixels two answers may differ by and still count as the same hit
 
@@ -64,8 +68,46 @@ def _run(script, args, bot):
     return out
 
 
+_ocr = {"n": 0, "s": 0.0, "fails": 0, "off": False, "warned": False}
+
+
+def _fast_ocr(bot, area, mode):
+    """The Python text reading, or None when it cannot be used for this call (then the script does it)."""
+    if FAST_OCR == "off" or _ocr["off"]:
+        return None
+    if not fastocr.AVAILABLE:
+        _ocr["off"] = True
+        bot.log("Fast text reading is not available (see fastocr.py for the pip install line). "
+                "Using the PowerShell script.", "WARN")
+        return None
+    started = time.perf_counter()
+    try:
+        words = fastocr.read(area, mode)
+    except fastocr.TooLarge:
+        return None          # a big area: the script reads it this once
+    except Exception as err:
+        _ocr["fails"] += 1
+        if _ocr["fails"] >= OCR_MAX_FAILS:
+            _ocr["off"] = True
+            bot.log(f"Fast text reading failed {OCR_MAX_FAILS} times in a row ({type(err).__name__}: {err}). "
+                    "Using the PowerShell script from now on.", "WARN")
+        elif not _ocr["warned"]:
+            _ocr["warned"] = True
+            bot.log(f"Fast text reading failed ({type(err).__name__}: {err}). The script reads this one.", "WARN")
+        return None
+    _ocr["fails"] = 0
+    _ocr["n"] += 1
+    _ocr["s"] += time.perf_counter() - started
+    if _ocr["n"] % OCR_REPORT_EVERY == 0:
+        bot.log(f"Text reading: {_ocr['n']} reads, {1000 * _ocr['s'] / _ocr['n']:.0f} ms each.")
+    return [Word(*w) for w in words]
+
+
 def ocr_words(bot, area, mode="normal"):
     """OCR of a screen area (x, y, w, h). Returns a list of Word (screen pixels)."""
+    fast = _fast_ocr(bot, area, mode)
+    if fast is not None:
+        return fast
     x, y, w, h = area
     out = _run(OCR_SCRIPT, [x, y, w, h, mode], bot)
     words = []
