@@ -6,3 +6,5 @@ Accounts.ini
 Logs/
 daily_progress.json
 remote_key.txt
+Loots/
+lootview_token.txt

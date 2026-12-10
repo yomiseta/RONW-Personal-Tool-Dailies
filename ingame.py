@@ -225,24 +225,40 @@ def open_event_item(bot, hwnd, area, target, text, confirm=0.3):
             return rect
         if attempt < TRIES:
             clear_loot(bot, hwnd)
-            if not (attempt in RECOVER_AT and _reopen_event_window(bot, hwnd)):
+            if attempt >= 2 and scene.world_visible(bot, hwnd):
+                # The game world is still on screen, so the Event window is not open: the icon click
+                # was lost (for example after an ad window was closed). The icon is clicked again.
+                bot.log("The game world is still showing, so the Event window did not open. "
+                        "Clicking the Event icon again.", "WARN")
+                click_fraction(bot, hwnd, EVENT_ICON, "Event icon")
+                bot.sleep(1.0)
+            elif not (attempt in RECOVER_AT and _reopen_event_window(bot, hwnd)):
                 bot.sleep(POLL)
     raise Halt(f"Stopped: the word '{target}' was not detected (Event list) after {TRIES} tries.")
 
 
-def press_go(bot, hwnd, point, area, word, what="Go", then=None):
+def press_go(bot, hwnd, point, area, word, what="Go", then=None, stuck=None, stuck_after=4):
     """Clicks Go, then watches whether it worked. The click worked when the window's title word is
     gone, or when the window that Go opens is showing (`then` = (area, word)). The old window can stay
     on screen for a moment while the next one loads, so it is looked at a few times before Go is
-    clicked again."""
+    clicked again.
+
+    `stuck` is an optional rescue that is called once, after `stuck_after` clicks without any effect.
+    When it returns True the job is done another way and press_go returns True; when it returns
+    False the bot stops, because the window it was working with has been closed by the rescue."""
     for attempt in range(1, GO_TRIES + 1):
         click_fraction(bot, hwnd, point, what, hold_ms=GO_HOLD_MS)
         for _ in range(GO_LOOKS):
             bot.sleep(GO_POLL)
             if then and find_word(read_words(bot, hwnd, then[0]), then[1]) is not None:
-                return
+                return False
             if find_word(read_words(bot, hwnd, area), word) is None:
-                return
+                return False
+        if stuck and attempt == stuck_after:
+            bot.log(f"{what}: {attempt} clicks had no effect. Trying another way.", "WARN")
+            if stuck():
+                return True
+            raise Halt(f"Stopped: the window ('{word}') stayed open after {attempt} clicks on {what}.")
         if attempt < GO_TRIES:
             bot.log(f"{what}: the window is still open, so the click did not register. "
                     f"Clicking again ({attempt}/{GO_TRIES - 1}).", "WARN")

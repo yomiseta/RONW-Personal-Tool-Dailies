@@ -23,6 +23,7 @@ QUESTS_TITLE_AREA = (0.04, 0.04, 0.18, 0.11)     # title of the Quests window
 GO_AREA = (0.681, 0.785, 0.752, 0.831)           # the Go button of the Quests window
 LIMIT_AREA = (0.200, 0.725, 0.800, 0.790)        # "You've reached today's participation limit..." line
 COORD_AREA = (0.885, 0.155, 0.945, 0.187)        # the map coordinates "293, 364" under the minimap
+MISSION_AREA = (0.203, 0.237, 0.333, 0.274)      # the running commission in the Daily list of the Quests window
 
 # The five quest cards. They are not used yet: they are for spotting rare rewards later.
 QUEST_AREAS = ((0.104, 0.267, 0.242, 0.511), (0.297, 0.275, 0.447, 0.498), (0.518, 0.282, 0.654, 0.511),
@@ -32,7 +33,7 @@ QUEST_AREAS = ((0.104, 0.267, 0.242, 0.511), (0.297, 0.275, 0.447, 0.498), (0.51
 GO = (0.499, 0.745)            # Go in the Quest Board info window
 START = (0.504, 0.796)         # Start Commission on the board
 CONFIRM = (0.621, 0.688)       # Start Commission in the confirmation window
-QUEST_ICON = (0.064, 0.405)    # opens the Quests window from the game world
+QUEST_ICON = (0.040, 0.153)    # Quest tab icon above the quest widget; opens the Quests window
 DAILY_TAB = (0.062, 0.407)     # Daily tab of the Quests window
 QUEST_GO = (0.714, 0.809)      # Go button of the Quests window
 LIMIT_CLOSE = (0.500, 0.930)   # empty space below "Tap blank space to close"
@@ -364,6 +365,35 @@ def _recover(bot, hwnd):
     ingame.press_go(bot, hwnd, QUEST_GO, GO_AREA, "go", "Go")
 
 
+def _resume_started(bot, hwnd):
+    """Go in the info window does nothing when the commission was started earlier (the run before
+    was interrupted). The Quests window is then used: its Daily tab shows the running commission,
+    and its Go button sends the character on with it. The text "Commission" slides to the left in
+    that list, so only "mission" is looked for. This is not the "Guild" marker, which belongs to the
+    Guild quest. Returns True when the commission was found and Go was pressed."""
+    bot.log("Quest Board: Go does not work. Checking the Quests window for a commission "
+            "that has already started.", "WARN")
+    ingame.leave_windows(bot, hwnd)
+    ingame.begin(bot, hwnd, "Quest Board: clicking the quest icon.")
+    ingame.click_fraction(bot, hwnd, QUEST_ICON, "Quest icon")
+    ingame.wait_word(bot, hwnd, QUESTS_TITLE_AREA, "quests", "Quests window")
+    ingame.click_fraction(bot, hwnd, DAILY_TAB, "Daily tab")
+    bot.sleep(1.0)
+    for look in range(1, ingame.TRIES + 1):
+        words = ingame.read_words(bot, hwnd, MISSION_AREA)
+        if ingame.find_word(words, "mission"):
+            bot.log("Quest Board: the commission has already started. Pressing Go in the Quests window.", "OK")
+            ingame.wait_word(bot, hwnd, GO_AREA, "go", "Go button of the Daily quest")
+            ingame.press_go(bot, hwnd, QUEST_GO, GO_AREA, "go", "Go (Quests window)")
+            return True
+        if look < ingame.TRIES:
+            ingame.clear_loot(bot, hwnd)
+            bot.sleep(ingame.POLL)
+    seen = " ".join(w.text for w in words)
+    bot.log(f"Quest Board: no running commission in the Daily tab. Text read: {seen[:80]}", "WARN")
+    return False
+
+
 def _limit_reached(bot, hwnd, daily, board_started):
     """From LIMIT_AFTER seconds after Start Commission on, looks for the "All commissions are completed"
     screen ("You've reached today's participation limit"). When it shows, the Quest Board is done:
@@ -506,10 +536,14 @@ def run(bot, hwnd, daily):
             return
 
         ingame.begin(bot, hwnd, "Quest Board: pressing Go.")
-        ingame.press_go(bot, hwnd, GO, POPUP_AREA, "board", "Go")
-        _wait_for_board(bot, hwnd)
-        _refresh_quests(bot, hwnd)
-        _start_commission(bot, hwnd)
+        resumed = ingame.press_go(bot, hwnd, GO, POPUP_AREA, "board", "Go", stuck=_resume_started)
+        if resumed:
+            # The commission was already running: no board to open, refresh or start.
+            bot.log("Quest Board: the running commission was resumed.", "OK")
+        else:
+            _wait_for_board(bot, hwnd)
+            _refresh_quests(bot, hwnd)
+            _start_commission(bot, hwnd)
         board_started = time.monotonic()
 
         if _watch(bot, hwnd, daily, (round_number == 1), board_started) == "done":

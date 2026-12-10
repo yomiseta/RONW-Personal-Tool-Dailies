@@ -27,6 +27,7 @@ from pathlib import Path
 
 import game
 import inputs
+import lootshot
 import scene
 import vision
 import winutil
@@ -54,6 +55,9 @@ OFFLINE_TITLE_AREA = (0.475, 0.292, 0.527, 0.333)   # "Info" title of the Offlin
 OFFLINE_CONFIRM = (0.624, 0.691)                    # its Confirm button
 OFFLINE_LOOKS = 2               # quick looks for that notice right after Continue Adventure
 OFFLINE_LOOK_GAP = 0.7          # seconds before each of those looks
+
+LOOT_SETTLE = 0.8               # seconds the Congrats window gets to show all its rewards before the picture is taken
+LOOT_SHOT_GAP = 3.0             # seconds in which the same Congrats window is not photographed again
 
 FIRST_WORLD_WAIT = 5.0          # seconds after Continue Adventure before the world is looked for
 WORLD_ROUNDS = 20               # further looks, one second apart, before the game is restarted
@@ -105,6 +109,7 @@ class CharacterState:
         self.menu_seen = False        # the Game Menu was opened by us and still has to be closed
         self.menu_close_tries = 0
         self.revives = 0
+        self.loot_shot_at = -LOOT_SHOT_GAP   # when the last Congrats picture was taken
         self.ready = False
 
 
@@ -186,6 +191,19 @@ def _reward_popup(words, rect):
     return None
 
 
+def _shoot_loot(bot, hwnd, st):
+    """Takes a picture of the Congrats window before it is closed. Only done in the first game world
+    scene: after Continue Adventure was pressed and until the world is ready. Congrats windows that
+    appear later in the run are not photographed (this file is not used after the login)."""
+    if st.continue_clicked_at is None or st.ready:
+        return
+    if time.monotonic() - st.loot_shot_at < LOOT_SHOT_GAP:
+        return   # the same window is still showing
+    bot.sleep(LOOT_SETTLE)
+    st.loot_shot_at = time.monotonic()
+    lootshot.save(bot, hwnd)
+
+
 def _close_reward_popup(bot, hwnd, rect, words, st):
     """Clicks the reward window away. Returns True when it was showing."""
     popup = _reward_popup(words, rect)
@@ -193,6 +211,7 @@ def _close_reward_popup(bot, hwnd, rect, words, st):
         return False
     st.unknown_count = 0
     st.fast_misses = 0
+    _shoot_loot(bot, hwnd, st)
     winutil.activate(hwnd)
     bot.sleep(random.uniform(0.1, 0.2))
     inputs.click_rect(bot, hwnd, popup, jitter=0.15)
@@ -210,6 +229,7 @@ def _close_congrats_ribbon(bot, hwnd, st):
         return False
     st.unknown_count = 0
     st.fast_misses = 0
+    _shoot_loot(bot, hwnd, st)
     winutil.activate(hwnd)
     bot.sleep(random.uniform(0.1, 0.2))
     inputs.click_rect(bot, hwnd, _rect_of(hits[0]), jitter=0.15)
