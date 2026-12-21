@@ -1,4 +1,5 @@
 """The in-game daily activities, each one a goal for the goal loop."""
+import random
 from dataclasses import dataclass
 
 import actions
@@ -158,6 +159,23 @@ class MonsterGoal(_InGameGoal):
         self._record()
 
 
+FIRST_THREE = ("inventory", "retrieval", "mail")   # always done first, in any order
+LAST = ("activity", "monster")                     # always the last two, in this order
+
+
+def shuffled_order():
+    """ORDER in a random sequence, for one account. The rules:
+      - the first three are Inventory check, Retrieve from Events and Check and read mails, in any order;
+      - the last two are always Activity reward and then Monster Extermination;
+      - the ones between (Peer Arena, Quest Board, Guild Dailies) are in any order."""
+    entries = {entry[0]: entry for entry in ORDER}
+    opening = [entries[key] for key in FIRST_THREE]
+    middle = [entry for entry in ORDER if entry[0] not in FIRST_THREE and entry[0] not in LAST]
+    random.shuffle(opening)
+    random.shuffle(middle)
+    return opening + middle + [entries[key] for key in LAST]
+
+
 # The order the goals are worked through for each account:
 # (name in DailyState, goal, name for the log, name of a goal that must be done first or None).
 ORDER = (
@@ -168,5 +186,5 @@ ORDER = (
     ("quest_board", QuestBoardGoal, "Quest Board", None),
     ("guild", GuildGoal, "Guild Dailies", None),
     ("activity", ActivityGoal, "Activity reward", None),
-    ("monster", MonsterGoal, "Monster Extermination", None),
+    ("monster", MonsterGoal, "Monster Extermination", "activity"),
 )

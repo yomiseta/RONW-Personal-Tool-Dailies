@@ -13,14 +13,22 @@ import accounts
 import actions
 import daily_goals
 import goals
+import humanize
 import ingame
 import launcher
 import logbook
 import progress
+import runerrors
+import scene
 import settings
 import winutil
 from character import WorldNotFound
 from errors import Halt, Stopped, StepFailed
+from collections import namedtuple
+
+# One run of one character: the account, the character number (1 to 4) and the name used for it in
+# the log, the ACTION bar, the daily progress and the file names (the account name for the first one).
+Job = namedtuple("Job", "acc number label")
 
 
 GOAL_TIMEOUT = 900     # seconds one goal may take before the bot gives up
@@ -30,7 +38,7 @@ CLOSE_WAIT = 20        # seconds the game gets to close by itself before its pro
 
 
 class Automation:
-    def __init__(self, log, set_action, on_done, launcher_path, area):
+    def __init__(self, log, set_action, on_done, launcher_path, area, login_only=None):
         self._console_log = log         # callable: log(message, level)
         self.log = self._log            # every log line also goes to the log file
         self.set_action = set_action    # callable: set_action(text)
@@ -44,6 +52,7 @@ class Automation:
         self._thread = None
         self.action = actions.IDLE      # the current goal; the loops below run while it stays unchanged
         self.account = ""               # the account being automated, shown in the ACTION bar
+        self.login_only = login_only    # (account name, character number): sign in only, then stop
 
     # ----- logging -----
     def _log(self, message, *level):
@@ -197,26 +206,32 @@ class Automation:
             self.log("Automation stopped.", "WARN")
         except StepFailed as err:
             self.log(str(err), "ERROR")
+            runerrors.add(self.account, err)
         except Exception as err:  # an unexpected bug: show it in the log and in the terminal
             self.log(f"Unexpected error: {type(err).__name__}: {str(err)[:200]}", "ERROR")
             traceback.print_exc()
         finally:
-            self._save_log()
+            if not self.login_only:
+                self._save_log()          # LOGIN ONLY writes no log file
             self.account = ""
             self.set_action(actions.IDLE)
             self.on_done()
 
     def _pending_accounts(self):
-        """The checked accounts that still have something to do today, in list order."""
-        queue = accounts.enabled(settings.load())
+        """The checked accounts' characters that still have something to do today, in list order.
+        Each account runs its chosen characters one after the other (the first one by default)."""
+        cfg = settings.load()
+        queue = accounts.enabled(cfg)
         if not queue:
             raise StepFailed("No account is checked. Open ACCOUNTS and tick at least one.")
         pending = []
         for acc in queue:
-            if progress.is_complete(acc.name):
-                self.log(f"{acc.name}: all daily activities are already done today. Skipped.")
-            else:
-                pending.append(acc)
+            for number in accounts.chars_of(cfg, acc.name):
+                label = accounts.char_label(acc.name, number)
+                if progress.is_complete(label):
+                    self.log(f"{label}: all daily activities are already done today. Skipped.")
+                else:
+                    pending.append(Job(acc, number, label))
         return queue, pending
 
     def _snapshot_error(self, name):
@@ -226,49 +241,104 @@ class Automation:
         except Exception:
             return None
 
-    def _login(self, acc):
-        """Logs the account in. When the game world is not found, the game is closed and opened once
-        more. When that fails as well, WorldNotFound goes to the caller, which skips the account."""
+    def _login(self, job):
+        """Logs the character in. When the game world is not found, the game is closed and opened once
+        more. When that fails as well, WorldNotFound goes to the caller, which skips the character."""
+        acc = job.acc
         try:
-            self.pursue(goals.LoginGoal(acc.name, acc.password))
+            self.pursue(goals.LoginGoal(acc.name, acc.password, job.number, job.label))
         except WorldNotFound as err:
             self.log(f"{err} Restarting the game...", "WARN")
             self._close_game("Closing the game to open it again...")
-            self.pursue(goals.LoginGoal(acc.name, acc.password))
+            self.pursue(goals.LoginGoal(acc.name, acc.password, job.number, job.label))
 
-    def _run_account(self, acc):
-        """Logs one account in and works through its daily activities."""
-        self._login(acc)
-        daily = daily_goals.DailyState.load(acc.name)
-        for key, goal_class, label, needs in daily_goals.ORDER:
+    def _run_account(self, job):
+        """Logs one character in and works through its daily activities."""
+        self._login(job)
+        daily = daily_goals.DailyState.load(job.label)
+        order = daily_goals.shuffled_order()      # a different sequence for every character
+        self.log("Order today: " + ", ".join(entry[2] for entry in order))
+        first = True
+        for key, goal_class, label, needs in order:
             if getattr(daily, key):
                 self.log(f"{label} was already done today. Skipped.")
             elif needs and not getattr(daily, needs):
                 self.log(f"{label} is skipped: {needs.replace('_', ' ')} is not done.", "WARN")
             else:
+                if not first:
+                    self._human_pause()
+                first = False
                 self.pursue(goal_class(daily))
 
+    def _human_pause(self):
+        """A short random pause between two activities, with a wandering pointer and now and then a
+        camera fidget. It never decides anything and never fails the account."""
+        hwnd = goals.game_window()
+        if hwnd is None:
+            return
+        try:
+            humanize.between_activities(self, hwnd, lambda: scene.world_visible(self, hwnd))
+        except Stopped:
+            raise
+        except Exception as err:               # a detail of the pause must not stop the run
+            self.log(f"Pause between activities skipped: {err}", "WARN")
+
+    def _login_only_workflow(self):
+        """LOGIN ONLY: signs one character in as far as the game world and stops. The game is left
+        open for the player. No daily activity is done and no progress is saved."""
+        name, number = self.login_only
+        cfg = settings.load()
+        acc = next((a for a in accounts.load_all() if a.name == name), None)
+        if acc is None:
+            raise StepFailed(f"The account {name} was not found.")
+        job = Job(acc, number, accounts.char_label(name, number))
+        self.log(f"LOGIN ONLY: {job.label}")
+        self.account = job.label
+        runerrors.clear()
+        if goals.game_window() is not None:
+            self._close_game("The game is already open. Closing it before the login...")
+        count = winutil.minimize_all(skip_pid=os.getpid())
+        self.log(f"Minimized {count} window(s).")
+        launcher.open_and_arrange(self, self.launcher_path)
+        try:
+            self._login(job)
+        except StepFailed as err:
+            shot = self._snapshot_error(job.label)
+            runerrors.add(job.label, err, shot)
+            self.log(f"The login of {job.label} stopped because of a problem: {err}", "ERROR")
+            if shot:
+                self.log(f"Screenshot of the problem saved: Logs/{shot}")
+            return
+        self.log(f"{job.label}: Continue Adventure was clicked. The game stays open.", "OK")
+
     def _workflow(self):
+        if self.login_only:
+            return self._login_only_workflow()
         queue, pending = self._pending_accounts()
         if not pending:
             self.log("Every checked account has finished its daily activities today. Nothing to do.", "OK")
             return
-        self.log(f"Accounts to automate: {len(pending)} of {len(queue)} checked.")
+        accounts_todo = len({job.acc.name for job in pending})
+        self.log(f"Accounts to automate: {accounts_todo} of {len(queue)} checked.")
+        if len(pending) != accounts_todo:
+            self.log(f"Characters to run: {len(pending)} (some accounts run more than one character).")
+        runerrors.clear()   # the ERRORS page of the remote shows only this run
         if goals.game_window() is not None:
             self._close_game("The game is already open. Closing it before starting...")
         count = winutil.minimize_all(skip_pid=os.getpid())
         self.log(f"Minimized {count} window(s).")
         launcher.open_and_arrange(self, self.launcher_path)
         skipped = []   # (account name, reason, screenshot file name) of the accounts that stopped because of a problem
-        for number, acc in enumerate(pending, 1):
-            self.log(f"Account {number} of {len(pending)}: {acc.name}")
-            self.account = acc.name
+        for number, job in enumerate(pending, 1):
+            self.log(f"Account {number} of {len(pending)}: {job.label}")
+            self.account = job.label
             try:
-                self._run_account(acc)
+                self._run_account(job)
             except StepFailed as err:   # includes Halt; a STOP from the console is not caught here
-                shot = self._snapshot_error(acc.name)   # first, while the game still shows the problem
-                skipped.append((acc.name, str(err), shot))
-                self.log(f"{acc.name} is skipped because of a problem: {err}", "ERROR")
+                shot = self._snapshot_error(job.label)   # first, while the game still shows the problem
+                skipped.append((job.label, str(err), shot))
+                runerrors.add(job.label, err, shot)
+                self.log(f"{job.label} is skipped because of a problem: {err}", "ERROR")
                 if shot:
                     self.log(f"Screenshot of the problem saved: Logs/{shot}")
             # The game is closed after every account, the last one included, so nothing is left running.

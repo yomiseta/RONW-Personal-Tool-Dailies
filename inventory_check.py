@@ -22,6 +22,7 @@ CONFIRM_POINT = (0.393, 0.818)   # Confirm Recycling
 BACK_POINT = (0.042, 0.074)      # back arrow that closes the inventory
 
 MIN_FREE = 1000        # the bag is cleaned when less capacity than this is left
+MAX_TOTAL_DIGITS = 5   # the capacity never goes beyond 100,000, so a longer total has a stray digit
 RECYCLE_WAIT = 3.0     # seconds after Confirm Recycling
 CLOSE_WAIT = 5.0       # seconds for the game world to return after closing the inventory
 
@@ -73,6 +74,21 @@ def _read_capacity(bot, hwnd):
                       f"{ingame.TRIES} tries. Text read: '{seen[:60]}'")
 
 
+def _fix_total(bot, used, total):
+    """Corrects a misread total. The capacity never goes beyond 100,000 (5 digits), so a longer
+    number has a stray digit at its end (113801 is really 11380). A total smaller than the used
+    weight has lost its last digit to the + button (1526 is really 15260)."""
+    if len(str(total)) > MAX_TOTAL_DIGITS:
+        fixed = int(str(total)[:-1])
+        bot.log(f"Inventory: the total {total} has a stray last digit. Using {fixed}.", "WARN")
+        total = fixed
+    if total < used:
+        # The + button hides the last digit of the total (15260 reads as 1526).
+        bot.log(f"Inventory: the total {total} looks cut off. Using {total * 10} as the lowest possible total.")
+        total *= 10
+    return total
+
+
 def run(bot, hwnd, daily):
     steps.need_assets(scene.BAG_ICON.name)
 
@@ -84,10 +100,7 @@ def run(bot, hwnd, daily):
     ingame.begin(bot, hwnd, "Inventory: checking the window.")
     steps.wait_text(bot, hwnd, TITLE_AREA, "inventory", "Inventory window")
     used, total = _read_capacity(bot, hwnd)
-    if total < used:
-        # The + button hides the last digit of the total (15260 reads as 1526).
-        bot.log(f"Inventory: the total {total} looks cut off. Using {total * 10} as the lowest possible total.")
-        total *= 10
+    total = _fix_total(bot, used, total)
     free = total - used
     bot.log(f"Inventory capacity: {used}/{total}, {free} left.")
 

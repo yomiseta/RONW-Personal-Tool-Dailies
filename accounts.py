@@ -18,6 +18,8 @@ from errors import StepFailed
 
 ACCOUNTS_FILE = Path(__file__).parent / "Accounts.ini"
 DISABLED_KEY = "disabled_accounts"   # settings.json: names of the accounts that are unchecked
+CHARS_KEY = "account_characters"     # settings.json: {account name: [character numbers to run]}
+CHAR_COUNT = 4                       # characters an account can have
 
 
 class AccountsError(StepFailed):
@@ -98,8 +100,37 @@ def set_enabled(settings, name, enabled):
     settings[DISABLED_KEY] = names
 
 
+def chars_of(settings, name):
+    """The character numbers (1 to 4) the bot runs for an account, in order. The first character
+    when nothing is chosen, which is also what every account did before this choice existed."""
+    chosen = settings.get(CHARS_KEY, {}).get(name, [])
+    valid = sorted({n for n in chosen if isinstance(n, int) and 1 <= n <= CHAR_COUNT})
+    return valid or [1]
+
+
+def set_chars(settings, name, numbers):
+    """Stores the characters to run for an account. Choosing only the first one (or none) removes
+    the entry, because that is the default."""
+    stored = dict(settings.get(CHARS_KEY, {}))
+    valid = sorted({n for n in numbers if isinstance(n, int) and 1 <= n <= CHAR_COUNT})
+    if valid and valid != [1]:
+        stored[name] = valid
+    else:
+        stored.pop(name, None)
+    settings[CHARS_KEY] = stored
+
+
+def char_label(name, number):
+    """How a character of an account is named in the log, the ACTION bar and the file names.
+    The first character keeps the plain account name, as before."""
+    return name if number == 1 else f"{name}-C{number}"
+
+
 def rename_in_settings(settings, old, new):
-    """Keeps the checked state when an account is renamed."""
+    """Keeps the checked state and the character choice when an account is renamed."""
+    if old in settings.get(CHARS_KEY, {}):
+        set_chars(settings, new, chars_of(settings, old))
+        set_chars(settings, old, [1])
     if old in settings.get(DISABLED_KEY, []):
         set_enabled(settings, old, True)
         set_enabled(settings, new, False)

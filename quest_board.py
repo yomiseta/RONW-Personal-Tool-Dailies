@@ -1,11 +1,13 @@
 """Quest Board: refreshes the commissions towards the best reward level, starts them and follows
 the quests until the Quest Board is done."""
+import random
 import re
 import time
 from difflib import SequenceMatcher
 
 from PIL import Image, ImageGrab
 
+import humanize
 import ingame
 import vision
 import winutil
@@ -63,6 +65,7 @@ CHECK_EVERY = 10               # seconds between looks at the quest widget and t
 STILL_CHECKS = 3               # looks in a row with the same coordinates before the character counts as stopped
 CLICKS_PER_MARKER = 3          # clicks on a marker for a stopped character before the bot gives up
 MISSING_TRIES = 3              # looks in a row without any marker before the Quest Board counts as finished
+BOARD_CYCLES = 3               # times the board is waited for, checked in the Quests window and Event window, and started again
 MAX_RECOVERY = 3               # times the Quests window is used before the bot stops
 MAX_CHECKS = 90                # looks at the quest widget before the bot gives up (15 minutes)
 
@@ -104,7 +107,7 @@ def _wait_for_board(bot, hwnd):
     """After Go, the character walks to the board. Looks for the Start Commission button at set times."""
     for number, wait in enumerate(BOARD_WAITS, 1):
         bot.log(f"Quest Board: waiting {wait} seconds for the board (look {number} of {len(BOARD_WAITS)}).")
-        bot.sleep(wait)
+        humanize.pointer_wait(bot, hwnd, wait)    # only the mouse moves while waiting: no camera, no zoom
         ingame.clear_loot(bot, hwnd)
         if ingame.find_word(ingame.read_words(bot, hwnd, MAIN_AREA), "commission"):
             bot.log("Quest Board: the board is open.")
@@ -347,6 +350,47 @@ def _look(bot, hwnd):
     return None, " | ".join(seen)
 
 
+def _open_board(bot, hwnd, daily):
+    """Waits for the board after Go, and starts the commission on it. When the board never shows
+    (the character can get stuck on the way), the cycle is:
+      a. look in the Quests window (Daily tab) for the running commission;
+      b. when it is not there, look in the Event window: if the Quest Board is already taken, it is
+         done; if not, press Go in its info window again;
+      c. wait for the board again, and repeat from a.
+    Returns "started" (the board was used), "running" (the commission was found running in the
+    Quests window and Go was pressed there) or "done" (the Event window shows it taken)."""
+    for cycle in range(1, BOARD_CYCLES + 1):
+        try:
+            _wait_for_board(bot, hwnd)
+        except Halt as err:
+            bot.log(f"Quest Board: {err} Checking the Quests window (cycle {cycle} of {BOARD_CYCLES}).", "WARN")
+        else:
+            _refresh_quests(bot, hwnd)
+            _start_commission(bot, hwnd)
+            return "started"
+
+        try:
+            running = _resume_started(bot, hwnd)           # step a
+        except Halt as err:                                # the Quests window itself did not open
+            bot.log(f"Quest Board: the Quests window could not be checked. {err}", "WARN")
+            running = False
+        if running:
+            bot.log("Quest Board: the running commission was found in the Quests window.", "OK")
+            return "running"
+
+        bot.log("Quest Board: no running commission. Checking the Event window.", "WARN")   # step b
+        taken, total = _open_and_read(bot, hwnd)
+        if taken >= total:
+            _finish(bot, hwnd, daily)
+            return "done"
+        if cycle < BOARD_CYCLES:
+            bot.log(f"Quest Board: not taken yet ({taken}/{total}). Pressing Go again.", "WARN")
+            ingame.begin(bot, hwnd, "Quest Board: pressing Go.")
+            ingame.press_go(bot, hwnd, GO, POPUP_AREA, POPUP_WORD, "Go")   # step c: wait again
+    raise Halt(f"Stopped: the Quest Board did not open after {BOARD_CYCLES} tries "
+               "(the Quests window and the Event window were checked each time).")
+
+
 def _verify_done(bot, hwnd, daily):
     """Looks at the Quest Board attempts again. Returns True when it is done (1/1)."""
     bot.log("Quest Board: checking whether it is finished.")
@@ -466,6 +510,7 @@ def _watch(bot, hwnd, daily, can_restart, board_started):
     last_coords = None
     still = 0            # looks in a row with the same coordinates
     was_moving = False
+    next_human = 0.0     # the time after which the next look-around may happen while moving
     clicks = {}          # clicks made on each marker because the character stood still
     resume = False       # set after a revive: the next marker is clicked without waiting for stillness
     for check in range(1, MAX_CHECKS + 1):
@@ -486,6 +531,9 @@ def _watch(bot, hwnd, daily, can_restart, board_started):
             # The character is doing the quest. The quest widget is not looked at.
             if not was_moving:
                 bot.log(f"Quest Board: the character is moving ({coords[0]}, {coords[1]}).")
+            if time.monotonic() >= next_human:
+                humanize.moving_activity(bot, hwnd)       # 2 to 5 s of mouse, camera and zoom
+                next_human = time.monotonic() + random.uniform(20, 60)
             was_moving, missing = True, 0
             clicks.clear()   # it is moving again, so any earlier click worked
         else:
@@ -550,10 +598,8 @@ def run(bot, hwnd, daily):
         if resumed:
             # The commission was already running: no board to open, refresh or start.
             bot.log("Quest Board: the running commission was resumed.", "OK")
-        else:
-            _wait_for_board(bot, hwnd)
-            _refresh_quests(bot, hwnd)
-            _start_commission(bot, hwnd)
+        elif _open_board(bot, hwnd, daily) == "done":
+            return
         board_started = time.monotonic()
 
         if _watch(bot, hwnd, daily, (round_number == 1), board_started) == "done":

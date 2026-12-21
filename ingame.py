@@ -8,6 +8,7 @@ import random
 import re
 from pathlib import Path
 
+import humanize
 import inputs
 import vision
 import scene
@@ -89,11 +90,38 @@ def clear_loot(bot, hwnd):
             return closed
         left, top, right, bottom = hits[0]
         winutil.activate(hwnd)
-        inputs.click_point(bot, hwnd, (left + right) // 2, (top + bottom) // 2)
+        # The X of an item pop-up is very small, so this click has no random offset.
+        inputs.click_point(bot, hwnd, (left + right) // 2, (top + bottom) // 2, radius=0)
         closed += 1
         bot.log(f"Item pop-up closed (#{closed}).")
         bot.sleep(0.5)
     return closed
+
+
+NOTICE_ICON = BASE / "assets" / "close_x.png"   # the round X of a pop-up (the same picture the login uses)
+NOTICE_REF_WIDTH = 1225                       # game window width when that picture was captured
+NOTICE_THRESHOLD = 0.65
+NOTICE_AREA = (0.30, 0.62, 0.72, 0.92)        # bottom centre: where the "War of Kings" notice and its like appear
+
+
+def close_notice_popup(bot, hwnd):
+    """A small notice (for example "War of Kings Registration") slides in at the bottom centre at the
+    start and at random times later. It does not block the game, but it stays until it is closed.
+    Looks for the round X picture in that area and clicks its exact centre. Returns True when closed."""
+    if not NOTICE_ICON.exists():
+        return False
+    rect = winutil.get_rect(hwnd)
+    hits, _ = vision.find_image(bot, vision.region(rect, *NOTICE_AREA), NOTICE_ICON,
+                                NOTICE_THRESHOLD, rect[2] / NOTICE_REF_WIDTH)
+    if not hits:
+        return False
+    left, top, right, bottom = hits[0]
+    winutil.activate(hwnd)
+    bot.sleep(random.uniform(0.1, 0.2))
+    inputs.click_point(bot, hwnd, (left + right) // 2, (top + bottom) // 2, radius=2)   # a small X
+    bot.log("Notice pop-up closed with its X.")
+    bot.sleep(0.5)
+    return True
 
 
 def close_ads(bot, hwnd):
@@ -106,26 +134,33 @@ def close_ads(bot, hwnd):
 def begin(bot, hwnd, text):
     """Start of a step: closes extra windows and item pop-ups first, then logs what the step does."""
     close_ads(bot, hwnd)
+    revive_if_dead(bot, hwnd)     # the Death screen hides every icon, so the step would not find anything
     clear_loot(bot, hwnd)
+    close_notice_popup(bot, hwnd)
+    # Now and then the camera is turned a little, like a player would. Only in the plain game world.
+    humanize.maybe_fidget(bot, hwnd, lambda: scene.world_visible(bot, hwnd))
     bot.log(text)
 
 
 # ----- clicking -----
-def click_fraction(bot, hwnd, point, what, hold_ms=None):
-    """Clicks a fixed point of the game window, exactly, with no random offset."""
+def click_fraction(bot, hwnd, point, what, hold_ms=None, radius=None):
+    """Clicks a fixed point of the game window. The click lands within inputs.CLICK_RADIUS pixels of
+    it (or within `radius` when that is given), and the pointer glides there."""
     x, y = screen_point(hwnd, *point)
     winutil.activate(hwnd)
     bot.sleep(random.uniform(0.1, 0.2))
-    inputs.click_point(bot, hwnd, x, y, hold_ms=hold_ms)
+    inputs.click_point(bot, hwnd, x, y, hold_ms=hold_ms, radius=radius)
     bot.log(f"{what}: clicked at x={x}, y={y}.")
 
 
 def click_word(bot, hwnd, rect, what):
-    """Clicks the exact centre of a word found on screen."""
+    """Clicks a word found on screen, near its centre. The random offset is kept inside the word,
+    so a small word is still hit."""
     x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+    reach = min(inputs.CLICK_RADIUS, max(0, min(rect[2] - rect[0], rect[3] - rect[1]) // 2 - 2))
     winutil.activate(hwnd)
     bot.sleep(random.uniform(0.1, 0.2))
-    inputs.click_point(bot, hwnd, x, y)
+    inputs.click_point(bot, hwnd, x, y, radius=reach)
     bot.log(f"{what}: clicked at x={x}, y={y}.")
 
 

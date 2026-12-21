@@ -1,6 +1,7 @@
 """Guild Dailies: accepts the daily guild quests and waits for the character to finish them."""
 import config
 import math
+import humanize
 import ingame
 from pathlib import Path
 
@@ -30,6 +31,7 @@ TRACKER_GUILD_AREA = (0.026, 0.208, 0.148, 0.229)    # "[Guild]Guild Daily(n/10)
 GUILD_LOOKS = 3           # looks for "Guild" in the tracker (the first one and two more)
 GUILD_LOOK_GAP = 2.0      # seconds between those looks
 TALK_ROUNDS = 2           # times Talk and Accept are pressed before the Quest window is used
+ENCOUNTER_LOOKS = 2       # tries to close a random Encounter pop-up before looking for the Talk prompt
 QUEST_ICON = (0.042, 0.156)                          # quest icon in the tracker: opens the Quest window
 QUEST_DAILY_TAB_AREA = (0.026, 0.383, 0.097, 0.429)  # "Daily" tab label of the Quest window
 DAILY_TAB = (0.061, 0.407)
@@ -186,16 +188,30 @@ def _guild_quest_showing(bot, hwnd):
     return False
 
 
+def _close_encounter_popup(bot, hwnd):
+    """A random "Encounter" quest can pop up in the middle of the screen (for example "Express
+    Delivery") and cover the Talk prompt. Its X is closed, so the guild NPC can be reached.
+    Looks up to ENCOUNTER_LOOKS times, because a second pop-up may follow the first."""
+    for _ in range(ENCOUNTER_LOOKS):
+        if not ingame.close_stray_popup(bot, hwnd):
+            return
+        bot.log("Guild Dailies: a pop-up was covering the screen. Closed it.", "WARN")
+
+
 def _talk_and_accept(bot, hwnd):
     """One round at the guild NPC: waits for the Talk prompt (one step forward with W when it is
     not showing), clicks Talk and then Accept."""
     ingame.begin(bot, hwnd, "Guild Dailies: looking for the Talk prompt.")
+    _close_encounter_popup(bot, hwnd)
     if not ingame.look_image(bot, hwnd, TALK_KEY_AREA, TALK_KEY_ICON):
         # The character is not close enough to the NPC yet: one step forward, then look again.
         bot.log("Guild Dailies: the Talk prompt is not showing. Moving forward with W.")
         ingame.move_forward(bot, hwnd)
         bot.sleep(0.5)
+        _close_encounter_popup(bot, hwnd)
     ingame.wait_image(bot, hwnd, TALK_KEY_AREA, TALK_KEY_ICON, "Talk key hint")
+    # A random wait of 0 to 5 s, with camera and zoom but no walking (the Talk prompt would go away).
+    humanize.pause_with_camera(bot, hwnd, "Guild Dailies")
     ingame.click_fraction(bot, hwnd, TALK, "Talk")
 
     ingame.begin(bot, hwnd, "Guild Dailies: looking for the Accept button.")

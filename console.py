@@ -9,6 +9,8 @@ from tkinter import filedialog
 import accounts_window
 import actions
 import config_window
+import hotkeys
+import login_only_window
 import picker
 import remote
 import screen
@@ -63,7 +65,12 @@ class Console:
             self.root, self.settings, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
         self.config_window = config_window.ConfigWindow(
             self.root, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
+        self.login_only_window = login_only_window.LoginOnlyWindow(
+            self.root, self.log, (self.game_area[0] + 40, self.game_area[1] + 40), self.start_login_only)
         self.remote = remote.start_if_enabled(self)    # the phone page, only when REMOTE = on in config.ini
+        # Alt+D pauses or resumes, Alt+S stops or starts, also while the game has the focus.
+        self.hotkeys = hotkeys.Hotkeys(lambda command: self.ui_queue.put(("hotkey", command)), self.log)
+        self.hotkeys.start()
 
     # ---------- layout ----------
     def _build_top(self):
@@ -85,11 +92,15 @@ class Console:
         self.btn_quit = GameButton(self.canvas, "QUIT", self.on_quit, theme.RED)
         self.btn_accounts = GameButton(self.canvas, "ACCOUNTS", self.on_accounts, theme.CYAN)
         self.btn_config = GameButton(self.canvas, "CONFIG", self.on_config, theme.TEXT)
+        self.btn_login_only = GameButton(self.canvas, "LOGIN ONLY", self.on_login_only, theme.GREEN)
         self.btn_skin = GameButton(self.canvas, "CHANGE SKIN", self.on_change_skin, theme.MAGENTA)
         for i, btn in enumerate((self.btn_start, self.btn_pause, self.btn_quit)):
             self.canvas.create_window(x, 100 + i * 56, window=btn, anchor="nw", width=bw, height=bh)
         self.canvas.create_window(x, 100 + 3 * 56, window=self.btn_accounts, anchor="nw", width=bw, height=bh)
         self.canvas.create_window(x, 100 + 4 * 56, window=self.btn_config, anchor="nw", width=bw, height=bh)
+        # The skin button sits at the bottom of this area; on a short screen the rows are packed closer.
+        step = min(56, max(40, (self.top_h - 56 - 100 - bh - 6) // 5))
+        self.canvas.create_window(x, 100 + 5 * step, window=self.btn_login_only, anchor="nw", width=bw, height=bh)
         self.canvas.create_window(x, self.top_h - 56, window=self.btn_skin, anchor="nw", width=bw, height=36)
 
     def _build_log(self):
@@ -172,6 +183,22 @@ class Console:
             self._refresh_buttons()
         elif kind == "remote":  # a button pressed on the phone page
             self._remote_command(item[1])
+        elif kind == "hotkey":  # Alt+D or Alt+S
+            self._hotkey_command(item[1])
+
+    def _hotkey_command(self, command):
+        """Alt+D pauses a running bot and resumes a paused one. Alt+S stops a running or paused bot
+        and starts an idle one. Like the remote, it does nothing when it makes no sense."""
+        if command == "pause":
+            if self.state in (RUNNING, PAUSED):
+                self.log("Shortcut Alt+D.", "INFO")
+                self.on_pause()
+        elif command == "startstop":
+            self.log("Shortcut Alt+S.", "INFO")
+            if self.state == IDLE and not self.settings.get("launcher_path"):
+                self.log("The launcher is not selected yet. Press START once.", "WARN")
+                return
+            self.on_start_stop()
 
     def _remote_command(self, command):
         """Carries out a command of the phone page like the matching button, and only when it makes
@@ -250,6 +277,30 @@ class Console:
         self.accounts_window.open()
 
 
+    def on_login_only(self):
+        if self.state != IDLE:
+            self.log("LOGIN ONLY can only be used while the automation is stopped.", "WARN")
+            return
+        self.login_only_window.open()
+
+    def start_login_only(self, name, number):
+        """Starts a run that only signs the chosen character in (up to the game world)."""
+        if self.state != IDLE:
+            return
+        path = self._ensure_launcher_path()
+        if not path:
+            return
+        self.accounts_window.close()
+        self.config_window.close(force=True)
+        self.automation = Automation(
+            log=self.log, set_action=self.set_action,
+            on_done=lambda: self.ui_queue.put(("done",)),
+            launcher_path=path, area=self.game_area, login_only=(name, number))
+        self.state = RUNNING
+        self.log(f"LOGIN ONLY started: {name}, character {number}.", "OK")
+        self.automation.start()
+        self._refresh_buttons()
+
     def on_config(self):
         if self.state != IDLE:
             self.log("The config can only be changed while the automation is stopped.", "WARN")
@@ -271,6 +322,7 @@ class Console:
         self._refresh_buttons()
 
     def on_quit(self):
+        self.hotkeys.stop()
         if self.automation:
             self.automation.stop()
         self.root.destroy()

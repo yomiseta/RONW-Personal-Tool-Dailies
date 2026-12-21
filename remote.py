@@ -30,10 +30,12 @@ from urllib.parse import parse_qs, urlparse
 import accounts
 import config
 import lootview
+import runerrors
 import settings
 
 KEY_FILE = Path(__file__).parent / "remote_key.txt"
 COMMANDS = ("start", "stop", "pause", "resume")
+MAX_CHARS_BODY = 512          # bytes of the request that chooses the characters of an account
 MAX_ACCOUNTS_BODY = 8192      # bytes of the request that checks or unchecks accounts
 _accounts_lock = threading.Lock()
 MAX_LINES_PER_REPLY = 400
@@ -120,7 +122,8 @@ def _accounts_state(console):
     except accounts.AccountsError as err:
         return {"error": str(err)}
     unchecked = accounts.disabled_names(console.settings)
-    return {"accounts": [{"name": n, "enabled": n not in unchecked} for n in names],
+    return {"accounts": [{"name": n, "enabled": n not in unchecked,
+                          "chars": accounts.chars_of(console.settings, n)} for n in names],
             "running": console.state != "IDLE"}
 
 
@@ -142,6 +145,24 @@ def _set_accounts(console, names, enabled):
     elif chosen:
         console.log(f"Remote: {len(chosen)} accounts {'checked' if enabled else 'unchecked'}.")
     return len(chosen)
+
+
+def _set_chars(console, name, chars):
+    """Saves which characters (1 to 4) of an account the bot runs, like the CHAR window of the
+    Accounts window. Only an account of Accounts.ini is accepted. Returns the saved list, or None
+    when the account is unknown or Accounts.ini cannot be read."""
+    with _accounts_lock:
+        try:
+            known = {acc.name for acc in accounts.load_all()}
+        except accounts.AccountsError:
+            return None
+        if name not in known:
+            return None
+        accounts.set_chars(console.settings, name, chars)
+        settings.save(console.settings)
+        saved = accounts.chars_of(console.settings, name)
+    console.log(f"Remote: characters of {name}: {', '.join(str(n) for n in saved)}.")
+    return saved
 
 
 def _grab_jpeg(console):
@@ -212,6 +233,19 @@ def make_handler(console, key):
                 if not self._authorised():
                     return
                 return self._json(200, _accounts_state(console))
+            if url.path == "/api/errors":
+                if not self._authorised():
+                    return
+                return self._json(200, {"errors": runerrors.items(), "running": console.state != "IDLE"})
+            if url.path == "/api/error/shot":
+                if not self._authorised():
+                    return
+                # Only a screenshot named in this run's error list is served, never a free file name.
+                name = parse_qs(url.query).get("name", [""])[0]
+                path = Path(__file__).parent / "Logs" / name
+                if name not in runerrors.shot_names() or not path.is_file():
+                    return self._json(404, {"error": "Not found."})
+                return self._send(200, path.read_bytes(), "image/png", "private, max-age=3600")
             if url.path == "/api/loots":
                 if not self._authorised():
                     return
@@ -231,7 +265,7 @@ def make_handler(console, key):
             if not _allowed(self._ip()):
                 return self._send(403, b"Forbidden")
             path = urlparse(self.path).path
-            if path not in ("/api/cmd", "/api/accounts"):
+            if path not in ("/api/cmd", "/api/accounts", "/api/chars"):
                 return self._send(404, b"Not found")
             if not self._authorised():
                 return
@@ -239,8 +273,22 @@ def make_handler(console, key):
                 length = int(self.headers.get("Content-Length", "0") or 0)
             except ValueError:
                 length = 0
-            if length > (MAX_ACCOUNTS_BODY if path == "/api/accounts" else 1024):
+            limit = {"/api/accounts": MAX_ACCOUNTS_BODY, "/api/chars": MAX_CHARS_BODY}.get(path, 1024)
+            if length > limit:
                 return self._send(413, b"Too large")
+            if path == "/api/chars":
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                    name, chars = body.get("name"), body.get("chars")
+                except (ValueError, AttributeError):
+                    name = chars = None
+                if (not isinstance(name, str) or not isinstance(chars, list)
+                        or not all(type(n) is int and 1 <= n <= accounts.CHAR_COUNT for n in chars)):
+                    return self._json(400, {"error": "A name and characters 1 to 4 are needed."})
+                saved = _set_chars(console, name, chars)
+                if saved is None:
+                    return self._json(404, {"error": "Unknown account."})
+                return self._json(200, {"ok": True, "chars": saved})
             if path == "/api/accounts":
                 try:
                     body = json.loads(self.rfile.read(length) or b"{}")
@@ -337,11 +385,11 @@ h1{margin:0;font-size:18px;letter-spacing:.06em;color:var(--cyan)}
 .t{color:var(--muted)}
 .l-OK{color:var(--green)}.l-WARN{color:var(--yellow)}.l-ERROR{color:var(--red)}
 #bar{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom))}
-#main,#pause{grid-column:span 3}#shot,#loot,#accts{grid-column:span 2}
+#main,#pause{grid-column:span 3}#shot,#loot,#accts,#errs{grid-column:span 2}
 button{flex:1;min-height:48px;border:1.5px solid currentColor;border-radius:10px;background:var(--bg);
        font:600 15px system-ui,sans-serif;letter-spacing:.04em;cursor:pointer}
 button:disabled{opacity:.35}
-#accts{color:var(--green)}#main{color:var(--green)}#main.stop{color:var(--red)}#pause{color:var(--yellow)}#shot{color:var(--cyan)}#loot{color:var(--magenta)}
+#errs{color:var(--red)}#accts{color:var(--green)}#main{color:var(--green)}#main.stop{color:var(--red)}#pause{color:var(--yellow)}#shot{color:var(--cyan)}#loot{color:var(--magenta)}
 #note{display:none;margin:0 16px 8px;color:var(--red);font-size:13px}
 .layer{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;
        gap:14px;padding:16px;background:rgba(5,8,15,.985)}
@@ -373,7 +421,17 @@ button:disabled{opacity:.35}
 .acct.on{border-color:var(--green)}
 .acct.on .box{background:var(--green);border-color:var(--green)}
 .acct .n{flex:none;width:28px;text-align:right;color:var(--muted);font-size:12px}
-.acct .name{overflow-wrap:anywhere}
+.acct .name{overflow-wrap:anywhere;flex:1}
+.acct .chr{flex:none;min-height:34px;padding:0 12px;border-radius:8px;color:var(--cyan);font-size:13px}
+#chars{gap:10px}
+.chk{display:flex;align-items:center;gap:12px;width:100%;max-width:320px;min-height:48px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer}
+.chk.on{border-color:var(--cyan)}
+.chk .box{flex:none;width:24px;height:24px;border:2px solid var(--muted);border-radius:6px;display:flex;align-items:center;justify-content:center;color:var(--bg)}
+.chk.on .box{background:var(--cyan);border-color:var(--cyan)}
+#errList{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:8px;width:100%}
+.err{flex:none;padding:10px 12px;border:1px solid var(--red);border-radius:10px;background:var(--panel);font-size:13px;overflow-wrap:anywhere}
+.err b{display:block;color:var(--yellow);margin-bottom:4px}
+.err a{color:var(--cyan);display:inline-block;margin-top:6px;cursor:pointer;text-decoration:underline}
 .acct.off .name{color:var(--muted)}
 #acctNote{flex:none;color:var(--muted);font-size:13px;min-height:1.2em}
 #viewInfo{flex:none;text-align:center;font-size:13px;color:var(--muted)}
@@ -391,6 +449,7 @@ button:disabled{opacity:.35}
   <button id="shot">SCREEN</button>
   <button id="loot">LOOTS</button>
   <button id="accts">ACCOUNTS</button>
+  <button id="errs">ERRORS</button>
 </div>
 
 <div id="login" class="layer">
@@ -431,6 +490,23 @@ button:disabled{opacity:.35}
   <div id="acctList"></div>
   <div class="bar2">
     <button id="acctClose" style="color:var(--muted)">CLOSE</button>
+  </div>
+</div>
+
+<div id="chars" class="layer">
+  <h1 id="charTitle">CHARACTERS</h1>
+  <div id="charBoxes" style="display:flex;flex-direction:column;gap:10px;width:100%;align-items:center"></div>
+  <div class="msg" id="charMsg" style="color:var(--muted)">No tick means the 1st character.</div>
+  <button id="charClose" style="flex:none;width:100%;max-width:320px;color:var(--muted)">CLOSE</button>
+</div>
+
+<div id="errors" class="layer full">
+  <header><h1>ERRORS</h1><span class="chip IDLE" id="errCount">0</span></header>
+  <div class="msg" id="errMsg"></div>
+  <div id="errList"></div>
+  <div class="bar2">
+    <button id="errAgain" style="color:var(--cyan)">REFRESH</button>
+    <button id="errClose" style="color:var(--muted)">CLOSE</button>
   </div>
 </div>
 
@@ -702,6 +778,11 @@ function renderAccounts() {
     row.appendChild(n);
     row.appendChild(box);
     row.appendChild(name);
+    const chr = document.createElement("button");
+    chr.className = "chr";
+    chr.textContent = (a.chars && a.chars.length && a.chars.join() !== "1") ? "CHAR " + a.chars.join(",") : "CHAR";
+    chr.onclick = ev => { ev.stopPropagation(); openChars(a); };   // does not check or uncheck the account
+    row.appendChild(chr);
     row.onclick = () => setAccounts([a.name], !a.enabled);
     list.appendChild(row);
   });
@@ -736,6 +817,107 @@ async function setAccounts(names, enabled) {
     $("acctNote").textContent = "The change was not saved.";
   }
 }
+
+// ----- Characters of one account -----
+let charAcct = null;
+
+function renderChars() {
+  const box = $("charBoxes");
+  box.textContent = "";
+  ["1st", "2nd", "3rd", "4th"].forEach((text, i) => {
+    const n = i + 1, on = charAcct.chars.includes(n);
+    const row = document.createElement("div");
+    row.className = "chk" + (on ? " on" : "");
+    const mark = document.createElement("span");
+    mark.className = "box";
+    mark.textContent = on ? "\u2713" : "";
+    const label = document.createElement("span");
+    label.textContent = text + " Character";
+    row.appendChild(mark);
+    row.appendChild(label);
+    row.onclick = () => toggleChar(n);
+    box.appendChild(row);
+  });
+}
+
+function openChars(a) {
+  charAcct = a;
+  $("charTitle").textContent = a.name;
+  $("charMsg").textContent = "No tick means the 1st character.";
+  renderChars();
+  $("chars").classList.add("on");
+}
+
+async function toggleChar(n) {
+  const before = charAcct.chars.slice();
+  const now = before.includes(n) ? before.filter(x => x !== n) : before.concat([n]).sort();
+  charAcct.chars = now;
+  renderChars();
+  try {
+    const r = await api("/api/chars", {method: "POST", body: JSON.stringify({name: charAcct.name, chars: now})});
+    if (!r.ok) throw new Error(r.status);
+    charAcct.chars = (await r.json()).chars;       // the server's answer: [1] when nothing is ticked
+  } catch (e) {
+    charAcct.chars = before;
+    $("charMsg").textContent = "The change was not saved.";
+  }
+  renderChars();
+  renderAccounts();
+}
+
+$("charClose").onclick = () => $("chars").classList.remove("on");
+
+// ----- Errors of the current run, each with a link to its screenshot -----
+let errUrls = [];
+
+async function viewErrorShot(name) {
+  try {
+    const r = await api("/api/error/shot?name=" + encodeURIComponent(name));
+    if (!r.ok) throw new Error(r.status);
+    const url = URL.createObjectURL(await r.blob());
+    errUrls.push(url);
+    window.open(url, "_blank");
+  } catch (e) {
+    $("errMsg").textContent = "The screenshot could not be opened.";
+  }
+}
+
+async function loadErrors() {
+  $("errMsg").textContent = "Loading...";
+  try {
+    const r = await api("/api/errors");
+    const data = await r.json();
+    if (!r.ok) throw new Error(r.status);
+    errUrls.forEach(u => URL.revokeObjectURL(u));
+    errUrls = [];
+    $("errList").textContent = "";
+    $("errCount").textContent = data.errors.length;
+    $("errMsg").textContent = data.errors.length ? "" : "No errors in this run.";
+    for (const e of data.errors) {
+      const card = document.createElement("div");
+      card.className = "err";
+      const head = document.createElement("b");
+      head.textContent = e.account + "  \u00b7  " + e.time;
+      const text = document.createElement("div");
+      text.textContent = e.message;
+      card.appendChild(head);
+      card.appendChild(text);
+      if (e.shot) {
+        const link = document.createElement("a");
+        link.textContent = "[VIEW SCREENSHOT]";
+        link.onclick = () => viewErrorShot(e.shot);
+        card.appendChild(link);
+      }
+      $("errList").appendChild(card);
+    }
+  } catch (e) {
+    $("errMsg").textContent = "The errors could not be loaded.";
+  }
+}
+
+$("errs").onclick = () => { $("errors").classList.add("on"); loadErrors(); };
+$("errAgain").onclick = loadErrors;
+$("errClose").onclick = () => $("errors").classList.remove("on");
 
 $("accts").onclick = () => { $("accounts").classList.add("on"); loadAccounts(); };
 $("acctClose").onclick = () => $("accounts").classList.remove("on");

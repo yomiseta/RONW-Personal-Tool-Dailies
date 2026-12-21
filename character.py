@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 
 import game
+import ingame
+import humanize
 import inputs
 import lootshot
 import scene
@@ -43,6 +45,11 @@ CONGRATS_AREA = (0.2, 0.15, 0.8, 0.65)   # middle of the window, as fractions of
 CONGRATS_TITLE_AREA = (0.43, 0.36, 0.58, 0.43)   # the "Congrats" ribbon of the reward window
 LEVEL_AREA = (0.04, 0.24, 0.30, 0.40)    # where the first character's "Lv." sits, as fractions of the window
 CONTINUE_POINT = (0.883, 0.828)          # Continue Adventure never moves, so it is clicked by position
+# The 2nd, 3rd and 4th characters of the list: the area of the "Lv." text and the point that is clicked.
+CHAR_SLOTS = {2: ((0.090, 0.393, 0.196, 0.437), (0.135, 0.409)),
+              3: ((0.099, 0.509, 0.202, 0.547), (0.133, 0.515)),
+              4: ((0.096, 0.620, 0.210, 0.663), (0.130, 0.625))}
+MAX_SELECT_MISSES = 3           # passes in which the chosen character is not found before the run is stopped
 
 NEWS_AREA = (0.444, 0.184, 0.613, 0.235)   # title of the "Recent News" window
 NEWS_CLOSE = (0.890, 0.210)                # its close button
@@ -55,6 +62,10 @@ OFFLINE_TITLE_AREA = (0.475, 0.292, 0.527, 0.333)   # "Info" title of the Offlin
 OFFLINE_CONFIRM = (0.624, 0.691)                    # its Confirm button
 OFFLINE_LOOKS = 2               # quick looks for that notice right after Continue Adventure
 OFFLINE_LOOK_GAP = 0.7          # seconds before each of those looks
+
+CLAIM_AREA = (0.380, 0.847, 0.619, 0.892)   # "Tap to Claim Today's Reward" of the monthly Kafra pass screen
+CLAIM_POINT = (0.500, 0.870)                # where that text is tapped (the centre of the area)
+CLAIM_WAIT = 1.5                            # seconds the claim screen gets to change after the tap
 
 LOOT_SETTLE = 0.8               # seconds the Congrats window gets to show all its rewards before the picture is taken
 LOOT_SHOT_GAP = 3.0             # seconds in which the same Congrats window is not photographed again
@@ -92,7 +103,9 @@ class WorldNotFound(Halt):
 class CharacterState:
     """What the stages have already done. The screen itself stays the source of truth."""
 
-    def __init__(self):
+    def __init__(self, character=1):
+        self.character = character    # which character of the account is played (1 to 4)
+        self.select_misses = 0        # passes in which that character was not found in the list
         self.use_strip = False        # the quick bottom-strip read is used once the game has got past the title
         self.just_tapped = False      # the title screen was just tapped: go straight to the character list
         self.awaiting_world = False   # Continue Adventure was pressed: _await_world looks for the world
@@ -135,11 +148,11 @@ def _continue_button(words):
     return None
 
 
-def _find_level(bot, hwnd):
-    """Looks for the "Lv." text of the first character, and only in the small area where it sits.
+def _find_level(bot, hwnd, area=LEVEL_AREA):
+    """Looks for the "Lv." text of a character, and only in the small area where it sits.
     Reading just that area is quick, and nothing else on the screen can be mistaken for it."""
     rect = winutil.get_rect(hwnd)
-    words = vision.ocr_words(bot, vision.region(rect, *LEVEL_AREA), "both")
+    words = vision.ocr_words(bot, vision.region(rect, *area), "both")
     found = [w for w in words if re.fullmatch(r"lv\w{0,3}", vision.norm(w.text))]
     return min(found, key=lambda w: w.y) if found else None
 
@@ -290,15 +303,18 @@ def _title_screens(bot, hwnd, st):
 
 # ----- character select -----
 def _select_first_character(bot, hwnd, st):
-    """Finds the first character's "Lv." and clicks its centre once it has held still.
+    """Selects the character the run is for: the first one by its "Lv." text, the others by their
+    fixed place in the list. Finds the "Lv." and clicks once it has held still.
     It looks every few tenths of a second. The text must be found at the same place twice in a
     row, so a moving or animated screen never causes a click on the wrong spot. If it cannot be
     seen after two looks, the game window is probably not fitted (the game can switch itself to
     full screen while loading), so the window is fitted again and the search carries on."""
     winutil.activate(hwnd)
+    slot = CHAR_SLOTS.get(st.character)          # None for the first character
+    area = slot[0] if slot else LEVEL_AREA
     previous, missing, refitted = None, 0, False
     for _ in range(LEVEL_POLLS):
-        word = _find_level(bot, hwnd)
+        word = _find_level(bot, hwnd, area)
         if word is None:
             previous = None
             missing += 1
@@ -312,11 +328,15 @@ def _select_first_character(bot, hwnd, st):
                 game.arrange(bot)
         else:
             if previous is not None and _same_spot(_rect_of(word), _rect_of(previous)):
-                x, y = _level_center(word)
-                inputs.click_point(bot, hwnd, x, y)
+                if slot:
+                    x, y = _click_fraction(bot, hwnd, slot[1])
+                    bot.log(f"Character {st.character} selected: clicked at x={x}, y={y}.")
+                else:
+                    x, y = _level_center(word)
+                    inputs.click_point(bot, hwnd, x, y)
+                    bot.log(f"First character selected: Lv. at x={x}, y={y}.")
                 st.character_selected = True
                 st.resizes = 0
-                bot.log(f"First character selected: Lv. at x={x}, y={y}.")
                 return True
             previous = word
         bot.sleep(LEVEL_POLL)
@@ -354,6 +374,10 @@ def _character_select(bot, hwnd, st):
 
     if not st.character_selected:
         if not _select_first_character(bot, hwnd, st):
+            st.select_misses += 1
+            if st.character > 1 and st.select_misses >= MAX_SELECT_MISSES:
+                raise StepFailed(f"Character {st.character} was not found in the character list "
+                                 f"(the account may have fewer characters).")
             return  # not found this time, the next pass starts again
         bot.sleep(CONTINUE_DELAY)
 
@@ -363,12 +387,33 @@ def _character_select(bot, hwnd, st):
     winutil.activate(hwnd)
     inputs.click_point(bot, hwnd, x, y, hover_ms=150)
     st.continue_clicked_at = time.monotonic()
+    st.awaiting_world = True
+    if getattr(bot, "login_only", None):
+        bot.log(f"Continue Adventure clicked at x={x}, y={y}.")
+        return                    # LOGIN ONLY ends here: no world check, no pop-ups, no Esc
     bot.log(f"Continue Adventure clicked at x={x}, y={y}. Waiting for the game world...")
     _offline_check(bot, hwnd, st)
-    st.awaiting_world = True
 
 
 # ----- waiting for the game world after Continue Adventure -----
+def _claim_showing(bot, hwnd):
+    """True when the daily reward screen of the monthly Kafra pass asks to be tapped."""
+    joined = "".join(vision.norm(w.text) for w in _read_area(bot, hwnd, CLAIM_AREA))
+    return "claim" in joined or "taptoc" in joined
+
+
+def _claim_daily_reward(bot, hwnd, st):
+    """Accounts with the VIP monthly Kafra pass get a "Tap to Claim Today's Reward" screen after
+    Continue Adventure. It is tapped once at its fixed point. Returns True when it was showing."""
+    if not _claim_showing(bot, hwnd):
+        return False
+    x, y = _click_fraction(bot, hwnd, CLAIM_POINT)
+    bot.log(f"Tap to Claim Today's Reward: tapped at x={x}, y={y}.")
+    st.unknown_count = 0
+    bot.sleep(CLAIM_WAIT)
+    return True
+
+
 def _handle_login_screens(bot, hwnd, st):
     """What can be in the way while the world is expected. Returns True when one of them was
     dealt with, which means Esc must not be pressed this round."""
@@ -385,6 +430,8 @@ def _handle_login_screens(bot, hwnd, st):
         return True
     if _continue_button(words):                     # still on the character screen
         _character_select(bot, hwnd, st)
+        return True
+    if _claim_daily_reward(bot, hwnd, st):          # last check: the monthly pass reward screen
         return True
     return False
 
@@ -454,12 +501,21 @@ def _game_world(bot, hwnd, state, st):
         strip_rect, strip_words = scene.read_strip(bot, hwnd)
         if _close_reward_popup(bot, hwnd, strip_rect, strip_words, st):
             st.popups_scanned = False
+        elif ingame.close_notice_popup(bot, hwnd):     # the notice pop-up at the bottom centre
+            st.popups_scanned = False
         return
 
     if st.menu_seen:
         # The menu was opened and closed again and nothing else is on screen: the world is clear.
         st.ready = True
         bot.log("The game world is ready.", "OK")
+        # First detection after login: walk, turn the camera and zoom for 15 to 30 seconds, as a
+        # player who has just arrived would. The Game Menu is closed and the world is clear here.
+        winutil.activate(hwnd)
+        if getattr(bot, "login_only", None):
+            return                            # LOGIN ONLY hands the game over right away
+        humanize.wander(bot, hwnd, died=lambda: ingame.revive_if_dead(bot, hwnd))
+        ingame.revive_if_dead(bot, hwnd)      # it may have died in the last moments of the routine
         return
 
     # Escape closes whatever is on top. When nothing is left to close it opens the Game Menu,

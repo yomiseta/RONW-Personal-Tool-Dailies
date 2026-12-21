@@ -1,5 +1,6 @@
 """Peer Arena: sweeps every remaining daily attempt."""
 import ingame
+from errors import StepFailed
 
 EVENT_LIST_AREA = (0.048, 0.281, 0.652, 0.765)   # the list of daily events
 POPUP_AREA = (0.388, 0.206, 0.588, 0.315)        # title of the Peer Arena info window
@@ -33,6 +34,13 @@ def _scan_event_list(bot, hwnd):
         if scan < EVENT_SCANS:
             ingame.clear_loot(bot, hwnd)
             bot.sleep(ingame.POLL)
+    # Not finding it only means "this account does not have it" when the Event window really is open
+    # and its list was read. A window left open over the game (the Mail window, for example) would
+    # look the same, and the activity would be marked as done without having been tried.
+    if not ingame.event_open(bot, hwnd):
+        raise StepFailed("Peer Arena: the Event window is not open, so its list could not be read.")
+    if not ingame.read_words(bot, hwnd, EVENT_LIST_AREA):
+        raise StepFailed("Peer Arena: the Event list is empty or could not be read.")
     return None
 
 
@@ -58,6 +66,7 @@ def run(bot, hwnd, daily):
     ingame.press_go(bot, hwnd, GO, POPUP_AREA, "arena", "Go", then=(MAIN_AREA, "arena"))
 
     attempts = None   # known after the first read, and then from each result screen
+    used_up = False   # True once the attempts are 0/total: only then is Peer Arena done
     for _ in range(MAX_ROUNDS):
         ingame.begin(bot, hwnd, "Peer Arena: checking the main window.")
         ingame.wait_word(bot, hwnd, MAIN_AREA, "arena", "Peer Arena main window")
@@ -66,6 +75,7 @@ def run(bot, hwnd, daily):
             attempts, total = ingame.wait_ratio(bot, hwnd, ATTEMPT_AREA, "Peer Arena attempts")
         bot.log(f"Peer Arena attempts left: {attempts}/{total}.")
         if attempts == 0:
+            used_up = True
             break
 
         # Nothing can pop up between the last look and this click, so it follows straight away.
@@ -78,6 +88,7 @@ def run(bot, hwnd, daily):
                                     poll=RESULT_POLL)
         bot.log(f"Attempts remaining: {left}/{total}.")
         if left == 0:
+            used_up = True
             ingame.begin(bot, hwnd, "Peer Arena: no attempts left, leaving.")
             ingame.click_fraction(bot, hwnd, EXIT, "Exit")
             break
@@ -87,5 +98,8 @@ def run(bot, hwnd, daily):
     # The info window (Go) shows again behind the arena window, so it is closed too. The next
     # activity starts in the Event window.
     ingame.back_to_event(bot, hwnd, popup=(POPUP_AREA, "arena"))
+    if not used_up:
+        raise StepFailed(f"Peer Arena: {attempts} attempt(s) are still left after {MAX_ROUNDS} rounds. "
+                         "It is not marked as done.")
     daily.peer_arena = 1
     bot.log("Peer Arena done.", "OK")

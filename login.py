@@ -99,15 +99,63 @@ def click_launch_game(bot):
     inputs.click_rect(bot, got[0], button)
 
 
+def find_remember(words):
+    """Boxes of the 'Remember Me' text as (left, top, right, bottom). A word only has to contain
+    'remember', because the check box beside it can be read as part of the word (for example
+    'IRemember') since the launcher's login window was redrawn."""
+    hits = []
+    for w in words:
+        if "remember" in vision.norm(w.text):
+            hits.append((w.x, w.y, w.x + w.w, w.y + w.h))
+    return hits
+
+
+def login_window_open(words):
+    """True when the launcher shows the login window. 'Remember Me' is the main sign. When it is
+    not read, the two field labels, or the label with 'Forgot Password', are enough."""
+    if find_remember(words):
+        return True
+    has_account = bool(vision.find_phrases(words, "enter account"))
+    has_password = bool(vision.find_phrases(words, "enter password"))
+    has_forgot = bool(vision.find_phrases(words, "forgot password"))
+    return (has_account and has_password) or ((has_account or has_password) and has_forgot)
+
+
+def _locate_from_fields(words, rect):
+    """Fallback when 'Remember Me' is not read: the 'Enter Account' and 'Enter Password' labels
+    give the two field positions, and the 'Log In' text below them gives the button."""
+    account = vision.find_phrases(words, "enter account")
+    password = vision.find_phrases(words, "enter password")
+    if not account or not password:
+        return None
+    a_left, a_top, a_right, a_bottom = account[0]
+    p_left, p_top, p_right, p_bottom = password[0]
+    account_y = (a_top + a_bottom) / 2
+    password_y = (p_top + p_bottom) / 2
+    scale = (password_y - account_y) / 62        # the two fields are about 62 units apart at scale 1
+    if not 0.5 < scale < 2:
+        return None
+    login_y = password_y + 139 * scale
+    wx, wy, ww, wh = rect
+    for l, t, r, b in vision.find_phrases(words, "log in"):
+        cx, cy = (l + r) / 2, (t + b) / 2
+        if cx < wx + ww * 0.45 and cy > password_y + 60 * scale:
+            login_y = cy
+            break
+    x = int(a_left + 190 * scale)               # inside the field, clear of the icon at its left
+    return {"account": (x, int(account_y)), "password": (x, int(password_y)),
+            "login": (x, int(login_y)), "scale": scale}
+
+
 def locate_fields(words, rect):
     """Works out where the account field, the password field and the Log In button are.
 
     The 'Remember Me' text and the 'Log In' button text are used as anchors. The offsets were
     measured on a launcher about 1180 px wide and are scaled to the actual window size.
     Returns a dict of screen positions, or None if the anchor text is missing."""
-    remember = vision.find_phrases(words, "remember")
+    remember = find_remember(words)
     if not remember:
-        return None
+        return _locate_from_fields(words, rect)
     wx, wy, ww, wh = rect
     r_left, r_top, r_right, r_bottom = remember[0]
     remember_y = (r_top + r_bottom) / 2
@@ -230,7 +278,7 @@ def _wait_login_window(bot, switching):
             return None
         words = got[2]
         if switching:
-            ok = bool(vision.find_phrases(words, "remember"))
+            ok = login_window_open(words)
         else:
             ok = bool(vision.find_phrases(words, "enter account")) and \
                  bool(vision.find_phrases(words, "enter password"))
@@ -238,7 +286,8 @@ def _wait_login_window(bot, switching):
 
     result = bot.wait_until(check, STEP_TIMEOUT, POLL)
     if result is None:
-        raise StepFailed("The login window did not appear.")
+        read = " ".join(_seen["words"])[:200] or "(nothing)"
+        raise StepFailed(f"The login window did not appear. Text read: {read}")
     return None if result == "GAME" else result
 
 
@@ -249,7 +298,7 @@ def _wait_login_closed(bot, hwnd, login_point):
         got = _launcher_words(bot)
         if not got:
             return None
-        if vision.find_phrases(got[2], "remember"):
+        if login_window_open(got[2]):
             return None
         return bool(vision.find_phrases(got[2], "launch game"))
 

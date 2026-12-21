@@ -7,7 +7,7 @@ import settings
 import theme
 from widgets import GameButton
 
-WIDTH, HEIGHT = 560, 540
+WIDTH, HEIGHT = 640, 540
 ROW_H = 46                 # height of one account row
 ROW_GAP = 2                # vertical padding above and below a row
 EDGE_SCROLL = 24           # pixels from the list edge where dragging starts to scroll it
@@ -131,6 +131,9 @@ class AccountsWindow:
             side="right", padx=(4, 8), ipadx=4)
         GameButton(frame, "EDIT", lambda: self._edit(acc), theme.YELLOW, FONT_SMALL).pack(
             side="right", padx=4, ipadx=4)
+        char_button = GameButton(frame, self._char_text(acc), lambda: self._chars(acc), theme.CYAN, FONT_SMALL)
+        char_button.pack(side="right", padx=4, ipadx=4)
+        row["char_button"] = char_button
         name = tk.Label(frame, text=acc.name, font=FONT_NAME, fg=theme.TEXT, bg=theme.BG, anchor="w",
                         cursor="fleur")
         name.pack(side="left", fill="x", expand=True, padx=6)
@@ -141,6 +144,55 @@ class AccountsWindow:
             handle.bind("<B1-Motion>", self._drag_move)
             handle.bind("<ButtonRelease-1>", self._drag_end)
         return row
+
+    def _char_text(self, acc):
+        """CHAR, or CHAR with the numbers when other characters than the first are chosen."""
+        chosen = accounts.chars_of(self.settings, acc.name)
+        return "CHAR" if chosen == [1] else "CHAR " + ",".join(str(n) for n in chosen)
+
+    def _chars(self, acc):
+        """The Character window: tick the characters of this account that the bot should run.
+        They run one after the other, the game being closed and the account logged in again between
+        them. Nothing ticked means the first character, which is the default."""
+        dlg = tk.Toplevel(self.win)
+        dlg.title("Characters")
+        dlg.configure(bg=theme.BG)
+        dlg.transient(self.win)
+        dlg.attributes("-topmost", True)
+        dlg.resizable(False, False)
+        x, y = self.win.winfo_rootx() + 90, self.win.winfo_rooty() + 120
+        dlg.geometry(f"360x330+{x}+{y}")
+
+        tk.Label(dlg, text="CHARACTERS", font=theme.FONT_TITLE, fg=theme.CYAN, bg=theme.BG).pack(pady=(14, 0))
+        tk.Label(dlg, text=acc.name, font=FONT_NAME, fg=theme.TEXT, bg=theme.BG).pack(pady=(2, 8))
+
+        chosen = accounts.chars_of(self.settings, acc.name)
+        names = ("1st Character", "2nd Character", "3rd Character", "4th Character")
+        variables = []
+        for number, text in enumerate(names, 1):
+            var = tk.BooleanVar(value=number in chosen)
+            variables.append(var)
+            tk.Checkbutton(dlg, text=text, variable=var, font=FONT_NAME, fg=theme.TEXT, bg=theme.BG,
+                           activebackground=theme.BG, activeforeground=theme.GREEN, selectcolor=theme.BG,
+                           highlightthickness=0, bd=0, cursor="hand2", anchor="w",
+                           command=lambda: save()).pack(fill="x", padx=40, pady=3)
+        note = tk.Label(dlg, text="No tick means the 1st character.", font=theme.FONT_LOG,
+                        fg=theme.MUTED, bg=theme.BG)
+        note.pack(pady=(8, 0))
+
+        def save():
+            numbers = [n for n, var in enumerate(variables, 1) if var.get()]
+            accounts.set_chars(self.settings, acc.name, numbers)
+            self._save_settings()
+            for row in self.rows:
+                if row["account"] is acc:
+                    row["char_button"].config(text=self._char_text(acc))
+
+        bar = tk.Frame(dlg, bg=theme.BG)
+        bar.pack(side="bottom", fill="x", padx=20, pady=14)
+        GameButton(bar, "CLOSE", dlg.destroy, theme.RED).pack(fill="x", ipady=2)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.grab_set()
 
     def _renumber(self):
         for index, row in enumerate(self.rows, 1):
@@ -224,6 +276,7 @@ class AccountsWindow:
             return
         self.accounts.remove(acc)
         accounts.set_enabled(self.settings, acc.name, True)   # forget its unchecked mark
+        accounts.set_chars(self.settings, acc.name, [1])      # and its character choice
         self._save_settings()
         accounts.save_all(self.accounts)
         self._rebuild()
