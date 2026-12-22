@@ -9,6 +9,7 @@ GUILD = "Guild Dailies"
 INVENTORY = "Check inventory"
 ACTIVITY = "Claim activity reward"
 MONSTER = "Monster Extermination"
+AFK_GRIND = "AFK Grind"
 
 def logging_in(account):
     return f"Logging in {account}"

@@ -18,6 +18,7 @@ from errors import StepFailed
 
 ACCOUNTS_FILE = Path(__file__).parent / "Accounts.ini"
 DISABLED_KEY = "disabled_accounts"   # settings.json: names of the accounts that are unchecked
+AFK_KEY = "account_afk_monster"         # settings.json: {account name: {"1": monster name, ...}}
 CHARS_KEY = "account_characters"     # settings.json: {account name: [character numbers to run]}
 CHAR_COUNT = 4                       # characters an account can have
 
@@ -126,8 +127,32 @@ def char_label(name, number):
     return name if number == 1 else f"{name}-C{number}"
 
 
+def afk_monster(settings, name, number):
+    """The monster the character hunts in AFK Grind, or "None" when AFK Grind is off for it."""
+    value = settings.get(AFK_KEY, {}).get(name, {}).get(str(number), "None")
+    return value if isinstance(value, str) and value else "None"
+
+
+def set_afk_monster(settings, name, number, monster):
+    """Stores the AFK Grind monster of a character. "None" removes the entry (the default)."""
+    stored = {k: dict(v) for k, v in settings.get(AFK_KEY, {}).items()}
+    mine = stored.setdefault(name, {})
+    if monster and monster != "None":
+        mine[str(number)] = monster
+    else:
+        mine.pop(str(number), None)
+    if not mine:
+        stored.pop(name, None)
+    settings[AFK_KEY] = stored
+
+
 def rename_in_settings(settings, old, new):
-    """Keeps the checked state and the character choice when an account is renamed."""
+    """Keeps the checked state, the character choice and the AFK monsters when an account is renamed."""
+    for number in range(1, CHAR_COUNT + 1):
+        monster = afk_monster(settings, old, number)
+        if monster != "None":
+            set_afk_monster(settings, new, number, monster)
+            set_afk_monster(settings, old, number, "None")
     if old in settings.get(CHARS_KEY, {}):
         set_chars(settings, new, chars_of(settings, old))
         set_chars(settings, old, [1])

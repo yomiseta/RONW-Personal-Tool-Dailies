@@ -35,6 +35,7 @@ import settings
 
 KEY_FILE = Path(__file__).parent / "remote_key.txt"
 COMMANDS = ("start", "stop", "pause", "resume")
+MAX_AFK_BODY = 256            # bytes of the request that chooses an AFK Grind monster
 MAX_CHARS_BODY = 512          # bytes of the request that chooses the characters of an account
 MAX_ACCOUNTS_BODY = 8192      # bytes of the request that checks or unchecks accounts
 _accounts_lock = threading.Lock()
@@ -115,6 +116,15 @@ def _state(console, since):
             "last": rows[-1][0] if rows else since}
 
 
+def _monster_names():
+    """The AFK Grind monsters for the drop-down, "None" first. Only "None" when the folder cannot be read."""
+    try:
+        import AfkGrind
+        return AfkGrind.monster_names()
+    except Exception:
+        return ["None"]
+
+
 def _accounts_state(console):
     """The account names in file order with their checked state. Passwords are never sent."""
     try:
@@ -123,7 +133,10 @@ def _accounts_state(console):
         return {"error": str(err)}
     unchecked = accounts.disabled_names(console.settings)
     return {"accounts": [{"name": n, "enabled": n not in unchecked,
-                          "chars": accounts.chars_of(console.settings, n)} for n in names],
+                          "chars": accounts.chars_of(console.settings, n),
+                          "afk": {str(i): accounts.afk_monster(console.settings, n, i)
+                                  for i in range(1, accounts.CHAR_COUNT + 1)}} for n in names],
+            "monsters": _monster_names(),
             "running": console.state != "IDLE"}
 
 
@@ -163,6 +176,25 @@ def _set_chars(console, name, chars):
         saved = accounts.chars_of(console.settings, name)
     console.log(f"Remote: characters of {name}: {', '.join(str(n) for n in saved)}.")
     return saved
+
+
+def _set_afk(console, name, number, monster):
+    """Saves the AFK Grind monster of one character, like the drop-down of the Accounts window.
+    Only an account of Accounts.ini and a monster of the AfkGrind folder are accepted. Returns the
+    saved monster, or None when something is not accepted."""
+    if monster not in _monster_names():
+        return None
+    with _accounts_lock:
+        try:
+            known = {acc.name for acc in accounts.load_all()}
+        except accounts.AccountsError:
+            return None
+        if name not in known:
+            return None
+        accounts.set_afk_monster(console.settings, name, number, monster)
+        settings.save(console.settings)
+    console.log(f"Remote: AFK Grind monster of {name}, character {number}: {monster}.")
+    return monster
 
 
 def _grab_jpeg(console):
@@ -265,7 +297,7 @@ def make_handler(console, key):
             if not _allowed(self._ip()):
                 return self._send(403, b"Forbidden")
             path = urlparse(self.path).path
-            if path not in ("/api/cmd", "/api/accounts", "/api/chars"):
+            if path not in ("/api/cmd", "/api/accounts", "/api/chars", "/api/afk"):
                 return self._send(404, b"Not found")
             if not self._authorised():
                 return
@@ -273,9 +305,23 @@ def make_handler(console, key):
                 length = int(self.headers.get("Content-Length", "0") or 0)
             except ValueError:
                 length = 0
-            limit = {"/api/accounts": MAX_ACCOUNTS_BODY, "/api/chars": MAX_CHARS_BODY}.get(path, 1024)
+            limit = {"/api/accounts": MAX_ACCOUNTS_BODY, "/api/chars": MAX_CHARS_BODY,
+                     "/api/afk": MAX_AFK_BODY}.get(path, 1024)
             if length > limit:
                 return self._send(413, b"Too large")
+            if path == "/api/afk":
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                    name, number, monster = body.get("name"), body.get("number"), body.get("monster")
+                except (ValueError, AttributeError):
+                    name = number = monster = None
+                if (not isinstance(name, str) or type(number) is not int
+                        or not 1 <= number <= accounts.CHAR_COUNT or not isinstance(monster, str)):
+                    return self._json(400, {"error": "A name, a character 1 to 4 and a monster are needed."})
+                saved = _set_afk(console, name, number, monster)
+                if saved is None:
+                    return self._json(404, {"error": "Unknown account or monster."})
+                return self._json(200, {"ok": True, "monster": saved})
             if path == "/api/chars":
                 try:
                     body = json.loads(self.rfile.read(length) or b"{}")
@@ -424,8 +470,9 @@ button:disabled{opacity:.35}
 .acct .name{overflow-wrap:anywhere;flex:1}
 .acct .chr{flex:none;min-height:34px;padding:0 12px;border-radius:8px;color:var(--cyan);font-size:13px}
 #chars{gap:10px}
-.chk{display:flex;align-items:center;gap:12px;width:100%;max-width:320px;min-height:48px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer}
+.chk{display:flex;align-items:center;gap:12px;width:100%;max-width:380px;min-height:48px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer}
 .chk.on{border-color:var(--cyan)}
+.chk select{margin-left:auto;flex:none;max-width:45%;padding:6px;border-radius:8px;border:1.5px solid var(--cyan);background:var(--bg);color:var(--text);font:600 13px system-ui,sans-serif}
 .chk .box{flex:none;width:24px;height:24px;border:2px solid var(--muted);border-radius:6px;display:flex;align-items:center;justify-content:center;color:var(--bg)}
 .chk.on .box{background:var(--cyan);border-color:var(--cyan)}
 #errList{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:8px;width:100%}
@@ -758,7 +805,7 @@ $("viewBox").addEventListener("touchend", e => {
 }, {passive: true});
 
 // ----- Accounts: check or uncheck the accounts the bot works through -----
-let acctList = [];
+let acctList = [], acctMonsters = ["None"];
 
 function renderAccounts() {
   const list = $("acctList");
@@ -796,6 +843,7 @@ async function loadAccounts() {
     const data = await r.json();
     if (!r.ok || data.error) throw new Error(data.error || r.status);
     acctList = data.accounts;
+    acctMonsters = data.monsters || ["None"];
     renderAccounts();
     $("acctNote").textContent = data.running
       ? "The bot is running. A change counts from the next START." : "";
@@ -835,6 +883,16 @@ function renderChars() {
     label.textContent = text + " Character";
     row.appendChild(mark);
     row.appendChild(label);
+    const pick = document.createElement("select");          // the AFK Grind monster of this character
+    for (const m of acctMonsters) {
+      const opt = document.createElement("option");
+      opt.value = opt.textContent = m;
+      pick.appendChild(opt);
+    }
+    pick.value = (charAcct.afk && charAcct.afk[String(n)]) || "None";
+    pick.onclick = ev => ev.stopPropagation();               // does not tick or untick the character
+    pick.onchange = () => setAfk(n, pick.value);
+    row.appendChild(pick);
     row.onclick = () => toggleChar(n);
     box.appendChild(row);
   });
@@ -846,6 +904,20 @@ function openChars(a) {
   $("charMsg").textContent = "No tick means the 1st character.";
   renderChars();
   $("chars").classList.add("on");
+}
+
+async function setAfk(n, monster) {
+  const before = (charAcct.afk && charAcct.afk[String(n)]) || "None";
+  charAcct.afk = charAcct.afk || {};
+  charAcct.afk[String(n)] = monster;
+  try {
+    const r = await api("/api/afk", {method: "POST", body: JSON.stringify({name: charAcct.name, number: n, monster})});
+    if (!r.ok) throw new Error(r.status);
+  } catch (e) {
+    charAcct.afk[String(n)] = before;
+    $("charMsg").textContent = "The monster was not saved.";
+    renderChars();
+  }
 }
 
 async function toggleChar(n) {

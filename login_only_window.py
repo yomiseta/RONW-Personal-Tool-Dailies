@@ -13,9 +13,11 @@ ROW_H = 44
 
 
 class LoginOnlyWindow:
-    def __init__(self, root, log, position, start):
-        """`start(account, number)` is called when a character is chosen."""
+    def __init__(self, root, log, position, start, heading="LOGIN ONLY"):
+        """`start(account, number)` is called when a character is chosen. `heading` is the title
+        of the account list (the same pop-ups are used to choose the character for AFK Grind)."""
         self.root, self.log, self.position, self.start = root, log, position, start
+        self.heading = heading
         self.win = None          # the account list
         self.char_win = None     # the character list
 
@@ -55,7 +57,7 @@ class LoginOnlyWindow:
         if not names:
             self.log("There is no account yet. Add one in ACCOUNTS.", "WARN")
             return
-        win = self.win = self._popup("Login only", "LOGIN ONLY", "Choose the account.", (360, 520))
+        win = self.win = self._popup(self.heading.title(), self.heading, "Choose the account.", (360, 520))
         win.protocol("WM_DELETE_WINDOW", self.close)
         bar = tk.Frame(win, bg=theme.BG)
         bar.pack(side="bottom", fill="x", padx=12, pady=12)

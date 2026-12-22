@@ -1,14 +1,17 @@
 """The console window: control buttons, skin, log and the ACTION status bar."""
 import collections
+import ctypes
 import queue
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog
 
+import accounts
 import accounts_window
 import actions
 import config_window
+import AfkGrind
 import hotkeys
 import login_only_window
 import picker
@@ -48,10 +51,16 @@ class Console:
         # Everything to the right of the console is reserved for the launcher and the game: (x, y, w, h).
         self.game_area = (left + self.w, top, (right - left) - self.w, self.h)
 
+        self.root.title("RONW AUTOniBOSS")
         self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        self.root.geometry(f"{self.w}x{self.h}+{left}+{top}")
+        self.on_top = tk.BooleanVar(value=bool(self.settings.get("always_on_top", True)))
+        self.keys_on = tk.BooleanVar(value=bool(self.settings.get("key_commands", True)))
+        self.root.attributes("-topmost", self.on_top.get())
+        self._geometry = f"{self.w}x{self.h}+{left}+{top}"
+        self.root.geometry(self._geometry)
         self.root.configure(bg=theme.BG)
+        self._minimized = False
+        self.root.bind("<Map>", self._on_map)
 
         self._build_top()
         self._build_log()
@@ -59,7 +68,7 @@ class Console:
         self._refresh_buttons()
         self.root.after(50, self._drain_queue)
         self.log("Console ready. Press START.", "OK")
-        self.picker = picker.Picker(self.root, self.log, lambda: self.state != IDLE)
+        self.picker = picker.Picker(self.root, self.log, lambda: self.state != IDLE or not self.keys_on.get())
         self.picker.start()
         self.accounts_window = accounts_window.AccountsWindow(
             self.root, self.settings, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
@@ -67,10 +76,16 @@ class Console:
             self.root, self.log, (self.game_area[0] + 40, self.game_area[1] + 40))
         self.login_only_window = login_only_window.LoginOnlyWindow(
             self.root, self.log, (self.game_area[0] + 40, self.game_area[1] + 40), self.start_login_only)
+        self.last_char = None        # (account, character) logged in by LOGIN ONLY; the game is still open
+        self.afk_window = login_only_window.LoginOnlyWindow(
+            self.root, self.log, (self.game_area[0] + 40, self.game_area[1] + 40), self.start_afk_grind,
+            heading="AFK GRIND")
         self.remote = remote.start_if_enabled(self)    # the phone page, only when REMOTE = on in config.ini
         # Alt+D pauses or resumes, Alt+S stops or starts, also while the game has the focus.
-        self.hotkeys = hotkeys.Hotkeys(lambda command: self.ui_queue.put(("hotkey", command)), self.log)
+        self.hotkeys = hotkeys.Hotkeys(lambda command: self.ui_queue.put(("hotkey", command)), self.log,
+                                       enabled=self.keys_on.get())
         self.hotkeys.start()
+        self.root.after(300, self._show_in_taskbar)
 
     # ---------- layout ----------
     def _build_top(self):
@@ -99,9 +114,24 @@ class Console:
         self.canvas.create_window(x, 100 + 3 * 56, window=self.btn_accounts, anchor="nw", width=bw, height=bh)
         self.canvas.create_window(x, 100 + 4 * 56, window=self.btn_config, anchor="nw", width=bw, height=bh)
         # The skin button sits at the bottom of this area; on a short screen the rows are packed closer.
-        step = min(56, max(40, (self.top_h - 56 - 100 - bh - 6) // 5))
+        step = min(56, max(40, (self.top_h - 84 - 100 - bh - 6) // 5))
         self.canvas.create_window(x, 100 + 5 * step, window=self.btn_login_only, anchor="nw", width=bw, height=bh)
-        self.canvas.create_window(x, self.top_h - 56, window=self.btn_skin, anchor="nw", width=bw, height=36)
+        self.canvas.create_window(x, self.top_h - 84, window=self.btn_skin, anchor="nw", width=bw, height=36)
+        self.top_check = tk.Checkbutton(
+            self.canvas, text="Always on top", variable=self.on_top, command=self.on_toggle_top,
+            font=theme.FONT_LOG, fg=theme.TEXT, bg=theme.BG, activebackground=theme.BG,
+            activeforeground=theme.GREEN, selectcolor=theme.BG, highlightthickness=0, bd=0,
+            cursor="hand2", anchor="w")
+        self.canvas.create_window(x, self.top_h - 42, window=self.top_check, anchor="nw", width=bw // 2 - 4, height=30)
+        self.keys_check = tk.Checkbutton(
+            self.canvas, text="Key Command", variable=self.keys_on, command=self.on_toggle_keys,
+            font=theme.FONT_LOG, fg=theme.TEXT, bg=theme.BG, activebackground=theme.BG,
+            activeforeground=theme.GREEN, selectcolor=theme.BG, highlightthickness=0, bd=0,
+            cursor="hand2", anchor="w")
+        self.canvas.create_window(x + bw // 2, self.top_h - 42, window=self.keys_check, anchor="nw",
+                                  width=bw // 2, height=30)
+        self.btn_minimize = GameButton(self.canvas, "\u2013", self.on_minimize, theme.YELLOW)
+        self.canvas.create_window(self.w - 6, 6, window=self.btn_minimize, anchor="ne", width=40, height=28)
 
     def _build_log(self):
         frame = tk.Frame(self.root, bg=theme.PANEL, highlightthickness=2, highlightbackground=theme.CYAN)
@@ -193,6 +223,9 @@ class Console:
             if self.state in (RUNNING, PAUSED):
                 self.log("Shortcut Alt+D.", "INFO")
                 self.on_pause()
+        elif command == "afkgrind":
+            self.log("Shortcut Shift+G.", "INFO")
+            self.on_afk_grind()
         elif command == "startstop":
             self.log("Shortcut Alt+S.", "INFO")
             if self.state == IDLE and not self.settings.get("launcher_path"):
@@ -254,6 +287,7 @@ class Console:
             path = self._ensure_launcher_path()
             if not path:
                 return
+            self.last_char = None      # a normal run closes the game, so Shift+G no longer has a character
             self.accounts_window.close()
             self.config_window.close(force=True)
             self.automation = Automation(
@@ -277,6 +311,42 @@ class Console:
         self.accounts_window.open()
 
 
+    def on_afk_grind(self):
+        """Shift+G: AFK Grind for the character that LOGIN ONLY logged in. When the console does not
+        know which character is in the game, the account and character are asked first."""
+        if self.state != IDLE:
+            self.log("AFK Grind can only be started while the automation is stopped.", "WARN")
+            return
+        if self.last_char:
+            self.start_afk_grind(*self.last_char)
+        else:
+            self.afk_window.open()
+
+    def start_afk_grind(self, name, number):
+        """Starts AFK Grind for a character, in the game that is already open."""
+        if self.state != IDLE:
+            return
+        label = accounts.char_label(name, number)
+        monster = accounts.afk_monster(self.settings, name, number)
+        if monster == AfkGrind.NONE:
+            self.log(f"AFK Grind: no monster is set for {label}. Choose one in ACCOUNTS > CHAR.", "WARN")
+            return
+        if AfkGrind.get(monster) is None:
+            self.log(f"AFK Grind: there is no file for the monster {monster} in the AfkGrind folder.", "ERROR")
+            return
+        self.accounts_window.close()
+        self.config_window.close(force=True)
+        self.last_char = None
+        self.automation = Automation(
+            log=self.log, set_action=self.set_action,
+            on_done=lambda: self.ui_queue.put(("done",)),
+            launcher_path=self.settings.get("launcher_path", ""), area=self.game_area,
+            afk=(name, number, monster))
+        self.state = RUNNING
+        self.log(f"AFK Grind started: {label}, {monster}.", "OK")
+        self.automation.start()
+        self._refresh_buttons()
+
     def on_login_only(self):
         if self.state != IDLE:
             self.log("LOGIN ONLY can only be used while the automation is stopped.", "WARN")
@@ -297,6 +367,7 @@ class Console:
             on_done=lambda: self.ui_queue.put(("done",)),
             launcher_path=path, area=self.game_area, login_only=(name, number))
         self.state = RUNNING
+        self.last_char = (name, number)      # the game stays open with this character: Shift+G uses it
         self.log(f"LOGIN ONLY started: {name}, character {number}.", "OK")
         self.automation.start()
         self._refresh_buttons()
@@ -320,6 +391,50 @@ class Console:
             self.automation.resume()
             self.log("Resumed.", "OK")
         self._refresh_buttons()
+
+    # ---------- window: minimize, taskbar, always on top ----------
+    def _show_in_taskbar(self):
+        """The console has no title bar (overrideredirect), so Windows does not list it in the
+        taskbar. Giving its window the "app window" style makes it show there, like a normal app."""
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            style = user32.GetWindowLongW(hwnd, -20)                 # GWL_EXSTYLE
+            user32.SetWindowLongW(hwnd, -20, (style & ~0x00000080) | 0x00040000)   # no tool window, app window
+            self.root.withdraw()
+            self.root.after(30, self.root.deiconify)
+        except Exception:
+            pass
+
+    def on_minimize(self):
+        """Minimizes to the taskbar. A window without a title bar cannot be iconified, so the
+        title bar is given back for the moment and taken away again when the window is restored."""
+        self._minimized = True
+        self.root.overrideredirect(False)
+        self.root.iconify()
+
+    def _on_map(self, event):
+        if event.widget is self.root and self._minimized and self.root.state() == "normal":
+            self._minimized = False
+            self.root.overrideredirect(True)
+            self.root.geometry(self._geometry)
+            self.root.attributes("-topmost", self.on_top.get())
+            self.root.after(50, self._show_in_taskbar)
+
+    def on_toggle_top(self):
+        """The "Always on top" tick box: when it is off, other apps can cover the console."""
+        self.root.attributes("-topmost", self.on_top.get())
+        self.settings["always_on_top"] = self.on_top.get()
+        settings.save(self.settings)
+
+    def on_toggle_keys(self):
+        """The "Key Command" tick box: off releases Alt+D, Alt+S and Shift+G (and the picker keys
+        are ignored), so no key command works and other programs can use those keys."""
+        on = self.keys_on.get()
+        self.hotkeys.set_enabled(on)
+        self.settings["key_commands"] = on
+        settings.save(self.settings)
+        self.log("Key commands are on." if on else "Key commands are off.")
 
     def on_quit(self):
         self.hotkeys.stop()

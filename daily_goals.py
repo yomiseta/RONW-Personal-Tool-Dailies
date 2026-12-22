@@ -28,6 +28,7 @@ class DailyState:
     quest_board: int = 0
     activity: int = 0
     monster: int = 0
+    afk: int = 0        # AFK Grind: kept for this run only, it is not saved with the daily progress
 
     @classmethod
     def load(cls, account):
@@ -174,6 +175,40 @@ def shuffled_order():
     random.shuffle(opening)
     random.shuffle(middle)
     return opening + middle + [entries[key] for key in LAST]
+
+
+class AfkGoal(_InGameGoal):
+    """AFK Grind after Monster Extermination: only with a monster set for the character and at least
+    one active boost. Sends the character to the monster and logs the account out with the offline
+    idle on."""
+    title = actions.AFK_GRIND
+    key = "afk"
+    timeout = 1800
+
+    def __init__(self, daily, monster_name):
+        super().__init__(daily)
+        self.monster_name = monster_name
+
+    def is_done(self, bot):
+        return self.daily.afk == 1
+
+    def step(self, bot):
+        import AfkGrind
+        from AfkGrind import process
+        module = AfkGrind.get(self.monster_name)
+        if module is None:
+            raise StepFailed(f"AFK Grind has no file for the monster {self.monster_name}.")
+        hwnd = self._window()
+        if not process.boosts_active(bot, hwnd):
+            bot.log("AFK Grind: no boost is active (no points left), so it is not started.", "WARN")
+            self.daily.afk = 1
+            return
+        process.close_event_windows(bot, hwnd)
+        process.run(bot, hwnd, module)
+        self.daily.afk = 1
+
+    def _record(self):
+        pass        # not saved: a new START may grind again
 
 
 # The order the goals are worked through for each account:

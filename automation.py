@@ -38,7 +38,7 @@ CLOSE_WAIT = 20        # seconds the game gets to close by itself before its pro
 
 
 class Automation:
-    def __init__(self, log, set_action, on_done, launcher_path, area, login_only=None):
+    def __init__(self, log, set_action, on_done, launcher_path, area, login_only=None, afk=None):
         self._console_log = log         # callable: log(message, level)
         self.log = self._log            # every log line also goes to the log file
         self.set_action = set_action    # callable: set_action(text)
@@ -53,6 +53,7 @@ class Automation:
         self.action = actions.IDLE      # the current goal; the loops below run while it stays unchanged
         self.account = ""               # the account being automated, shown in the ACTION bar
         self.login_only = login_only    # (account name, character number): sign in only, then stop
+        self.afk = afk                  # (account name, character number, monster name): AFK Grind only
 
     # ----- logging -----
     def _log(self, message, *level):
@@ -211,8 +212,8 @@ class Automation:
             self.log(f"Unexpected error: {type(err).__name__}: {str(err)[:200]}", "ERROR")
             traceback.print_exc()
         finally:
-            if not self.login_only:
-                self._save_log()          # LOGIN ONLY writes no log file
+            if not self.login_only and not self.afk:
+                self._save_log()          # LOGIN ONLY and AFK Grind (Shift+G) write no log file
             self.account = ""
             self.set_action(actions.IDLE)
             self.on_done()
@@ -269,6 +270,19 @@ class Automation:
                     self._human_pause()
                 first = False
                 self.pursue(goal_class(daily))
+        self._afk_grind_step(job, daily)
+
+    def _afk_grind_step(self, job, daily):
+        """The last activity: AFK Grind, only when a monster is set for this character and Monster
+        Extermination is done. The goal itself checks that a boost is active."""
+        monster = accounts.afk_monster(settings.load(), job.acc.name, job.number)
+        if monster == "None":
+            self.log(f"AFK Grind: no monster is set for {job.label}. Skipped.")
+        elif not daily.monster:
+            self.log("AFK Grind is skipped: Monster Extermination is not done.", "WARN")
+        else:
+            self._human_pause()
+            self.pursue(daily_goals.AfkGoal(daily, monster))
 
     def _human_pause(self):
         """A short random pause between two activities, with a wandering pointer and now and then a
@@ -311,7 +325,38 @@ class Automation:
             return
         self.log(f"{job.label}: Continue Adventure was clicked. The game stays open.", "OK")
 
+    def _afk_workflow(self):
+        """AFK Grind (SHIFT+G): the game is already open with the character in the game world. Runs
+        the process of the character's monster, then closes the game."""
+        import AfkGrind
+        name, number, monster_name = self.afk
+        module = AfkGrind.get(monster_name)
+        label = accounts.char_label(name, number)
+        if module is None:
+            raise StepFailed(f"AFK Grind has no file for the monster {monster_name}.")
+        hwnd = goals.game_window()
+        if hwnd is None:
+            raise StepFailed("AFK Grind needs the game open with the character in the game world.")
+        self.account = label
+        runerrors.clear()
+        self.set_action(f"AFK Grind: {monster_name} ({label})")
+        self.log(f"AFK Grind: {label} hunts {monster_name}.")
+        try:
+            from AfkGrind import process
+            process.run(self, hwnd, module)
+        except StepFailed as err:
+            shot = self._snapshot_error(label)
+            runerrors.add(label, err, shot)
+            self.log(f"AFK Grind of {label} stopped because of a problem: {err}", "ERROR")
+            if shot:
+                self.log(f"Screenshot of the problem saved: Logs/{shot}")
+            return
+        self._close_game(f"AFK Grind is set for {label}. Closing the game...")
+        self.log(f"AFK Grind done for {label}.", "OK")
+
     def _workflow(self):
+        if self.afk:
+            return self._afk_workflow()
         if self.login_only:
             return self._login_only_workflow()
         queue, pending = self._pending_accounts()

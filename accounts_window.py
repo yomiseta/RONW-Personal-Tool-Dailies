@@ -1,7 +1,8 @@
 """The Accounts window: tick which accounts are automated, reorder, edit, delete and add them."""
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
+import AfkGrind
 import accounts
 import settings
 import theme
@@ -161,7 +162,7 @@ class AccountsWindow:
         dlg.attributes("-topmost", True)
         dlg.resizable(False, False)
         x, y = self.win.winfo_rootx() + 90, self.win.winfo_rooty() + 120
-        dlg.geometry(f"360x330+{x}+{y}")
+        dlg.geometry(f"500x380+{x}+{y}")
 
         tk.Label(dlg, text="CHARACTERS", font=theme.FONT_TITLE, fg=theme.CYAN, bg=theme.BG).pack(pady=(14, 0))
         tk.Label(dlg, text=acc.name, font=FONT_NAME, fg=theme.TEXT, bg=theme.BG).pack(pady=(2, 8))
@@ -169,15 +170,28 @@ class AccountsWindow:
         chosen = accounts.chars_of(self.settings, acc.name)
         names = ("1st Character", "2nd Character", "3rd Character", "4th Character")
         variables = []
+        monsters = AfkGrind.monster_names()          # "None" first, then one name per file of AfkGrind/
+        tk.Label(dlg, text="Character                         AFK Grind monster", font=theme.FONT_LOG,
+                 fg=theme.MUTED, bg=theme.BG).pack(anchor="w", padx=40)
         for number, text in enumerate(names, 1):
+            line = tk.Frame(dlg, bg=theme.BG)
+            line.pack(fill="x", padx=40, pady=3)
             var = tk.BooleanVar(value=number in chosen)
             variables.append(var)
-            tk.Checkbutton(dlg, text=text, variable=var, font=FONT_NAME, fg=theme.TEXT, bg=theme.BG,
+            tk.Checkbutton(line, text=text, variable=var, font=FONT_NAME, fg=theme.TEXT, bg=theme.BG,
                            activebackground=theme.BG, activeforeground=theme.GREEN, selectcolor=theme.BG,
                            highlightthickness=0, bd=0, cursor="hand2", anchor="w",
-                           command=lambda: save()).pack(fill="x", padx=40, pady=3)
-        note = tk.Label(dlg, text="No tick means the 1st character.", font=theme.FONT_LOG,
-                        fg=theme.MUTED, bg=theme.BG)
+                           command=lambda: save()).pack(side="left")
+            current = accounts.afk_monster(self.settings, acc.name, number)
+            box = ttk.Combobox(line, values=monsters, state="readonly", width=14,
+                               font=("Consolas", -14))
+            box.set(current if current in monsters else AfkGrind.NONE)
+            box.pack(side="right")
+            box.bind("<<ComboboxSelected>>",
+                     lambda e, n=number, b=box: self._set_afk(acc, n, b.get()))
+        note = tk.Label(dlg, text="No tick means the 1st character. A monster other than None turns AFK Grind on\n"
+                                  "for that character (it runs with SHIFT+G).",
+                        font=theme.FONT_LOG, fg=theme.MUTED, bg=theme.BG)
         note.pack(pady=(8, 0))
 
         def save():
@@ -193,6 +207,11 @@ class AccountsWindow:
         GameButton(bar, "CLOSE", dlg.destroy, theme.RED).pack(fill="x", ipady=2)
         dlg.bind("<Escape>", lambda e: dlg.destroy())
         dlg.grab_set()
+
+    def _set_afk(self, acc, number, monster):
+        """Saves the AFK Grind monster of one character ("None" switches it off)."""
+        accounts.set_afk_monster(self.settings, acc.name, number, monster)
+        self._save_settings()
 
     def _renumber(self):
         for index, row in enumerate(self.rows, 1):
@@ -277,6 +296,8 @@ class AccountsWindow:
         self.accounts.remove(acc)
         accounts.set_enabled(self.settings, acc.name, True)   # forget its unchecked mark
         accounts.set_chars(self.settings, acc.name, [1])      # and its character choice
+        for number in range(1, accounts.CHAR_COUNT + 1):      # and its AFK Grind monsters
+            accounts.set_afk_monster(self.settings, acc.name, number, "None")
         self._save_settings()
         accounts.save_all(self.accounts)
         self._rebuild()

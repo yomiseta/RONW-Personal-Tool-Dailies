@@ -184,6 +184,50 @@ def random_offset(radius):
             return dx, dy
 
 
+def jump_click(bot, hwnd, x, y):
+    """Clicks at once: the pointer jumps to the exact point and clicks, with no gliding, no random
+    offset and no waiting. For the rare moments when speed matters more than looking human."""
+    bot.checkpoint()
+    if winutil.root_window_at(int(x), int(y)) != hwnd:
+        raise StepFailed("Another window covers the click spot. Move it away and press START again.")
+    _move_to(int(x), int(y))
+    time.sleep(random.uniform(0.012, 0.03))
+    _send([_mouse(MOUSEEVENTF_LEFTDOWN)])
+    time.sleep(random.uniform(0.03, 0.06))
+    _send([_mouse(MOUSEEVENTF_LEFTUP)])
+
+
+def press_drag(bot, hwnd, start, targets, seconds=0.35):
+    """Presses the left button exactly at `start` (screen x, y), drags in straight lines through
+    every point of `targets` and releases at the last one. No random offset anywhere: it is for a
+    slider whose button must be taken at its centre. The button is always released, even on STOP."""
+    bot.checkpoint()
+    for x, y in (start, *targets):
+        if winutil.root_window_at(int(x), int(y)) != hwnd:
+            raise StepFailed("Another window covers the slider. Move it away and press START again.")
+    glide_to(bot, start[0], start[1])
+    time.sleep(random.uniform(0.08, 0.16))
+    _send([_mouse(MOUSEEVENTF_LEFTDOWN)])
+    try:
+        time.sleep(random.uniform(0.08, 0.16))
+        here = start
+        for target in targets:
+            began = time.perf_counter()
+            span = seconds * random.uniform(0.8, 1.2)
+            while True:
+                t = min((time.perf_counter() - began) / span, 1.0)
+                ease = t * t * (3 - 2 * t)
+                _move_to(here[0] + (target[0] - here[0]) * ease, here[1] + (target[1] - here[1]) * ease)
+                if t >= 1.0:
+                    break
+                time.sleep(0.005)
+            here = target
+            time.sleep(random.uniform(0.08, 0.18))
+    finally:
+        _send([_mouse(MOUSEEVENTF_LEFTUP)])
+    time.sleep(random.uniform(0.1, 0.2))
+
+
 def click_point(bot, hwnd, x, y, clicks=1, hover_ms=0, hold_ms=None, radius=None):
     """Glides the pointer to (x, y) and clicks.
     `radius` is how far from (x, y) the click may land, in pixels (CLICK_RADIUS by default). Use
