@@ -8,3 +8,7 @@ daily_progress.json
 remote_key.txt
 Loots/
 lootview_token.txt
+*.exe
+build/
+dist/
+*.spec
